@@ -21,8 +21,12 @@ from .core import (
     AFKOptimizerEngine,
     OptimizerConfig,
     abort_shutdown,
+    append_log,
+    clear_log_file,
     get_cpu_topology,
+    get_log_file_signature,
     is_admin,
+    read_log_file,
     read_telemetry,
     relaunch_as_admin,
     set_keep_awake,
@@ -143,21 +147,25 @@ class AFKOptimizerApp:
         self._timer_switches: list[ToggleSwitch] = []
         self._timer_buttons: list[RoundedButton] = []
         self._timer_tk_widgets: list[tk.Widget] = []
+        self._log_file_sig: tuple[int, int] = (-1, -1)
 
         self._build_layout()
         self._switch_page("control")
         self._sync_mode_ui()
         self._sync_timer_ui()
 
+        # Load full persisted log history from data/afk_optimizer.log immediately on startup
+        self._reload_log_from_file(force=True)
+
         if self.engine.is_afk_active() and self.config.enable_keep_awake:
             set_keep_awake(True)
             backup = self.engine.load_backup() or {}
-            self._append_log(
+            self._set_last_event(
                 f"Chế độ treo máy đang bật từ {backup.get('activated_at', '?')}. "
                 "Chọn Quay về trạng thái ban đầu bất cứ lúc nào."
             )
-        else:
-            self._append_log(
+        elif not self.lbl_last_event.cget("text"):
+            self._set_last_event(
                 f"Sẵn sàng với {len(self.topo['p_cores'])} luồng hiệu năng và {len(self.topo['e_cores'])} nhân tiết kiệm."
             )
 
@@ -833,6 +841,8 @@ class AFKOptimizerApp:
 
     def _switch_page(self, key: str) -> None:
         self.current_page = key
+        if key == "log":
+            self._reload_log_from_file()
         for k, frame in self.pages.items():
             if k == key:
                 frame.pack(fill=tk.BOTH, expand=True)
@@ -950,7 +960,7 @@ class AFKOptimizerApp:
 
         def worker() -> None:
             def ui_log(line: str) -> None:
-                self.root.after(0, lambda l=line: self._append_log(l))
+                self.root.after(0, lambda l=line: self._append_log(l, persist=False))
 
             try:
                 if currently_active:
@@ -958,7 +968,7 @@ class AFKOptimizerApp:
                 else:
                     self.engine.enable_afk(log_cb=ui_log)
             except Exception as exc:
-                ui_log(f"Lỗi thực thi: {exc}")
+                self.root.after(0, lambda e=exc: self._append_log(f"Lỗi thực thi: {e}", persist=True))
             finally:
                 self.root.after(0, self._finish_toggle)
 
@@ -1083,6 +1093,7 @@ class AFKOptimizerApp:
     def _timer_tick(self) -> None:
         if self.stop_event.is_set():
             return
+        self._reload_log_from_file()
         if self.timer_target_dt is not None and not self.timer_triggered:
             self._update_timer_label()
             if datetime.now() >= self.timer_target_dt:
@@ -1104,7 +1115,7 @@ class AFKOptimizerApp:
 
         def worker() -> None:
             def ui_log(line: str) -> None:
-                self.root.after(0, lambda l=line: self._append_log(l))
+                self.root.after(0, lambda l=line: self._append_log(l, persist=False))
 
             shutdown_ok = False
             try:
@@ -1118,9 +1129,9 @@ class AFKOptimizerApp:
                     if self.engine.is_afk_active():
                         self.engine.disable_afk(log_cb=ui_log, restart_stopped_apps=True)
                     else:
-                        ui_log("Đến giờ hẹn: chế độ treo máy đã tắt sẵn.")
+                        self.root.after(0, lambda: self._append_log("Đến giờ hẹn: chế độ treo máy đã tắt sẵn.", persist=True))
             except Exception as exc:
-                ui_log(f"Lỗi thực thi hẹn giờ: {exc}")
+                self.root.after(0, lambda e=exc: self._append_log(f"Lỗi thực thi hẹn giờ: {e}", persist=True))
             finally:
                 def done() -> None:
                     self.busy = False
@@ -1152,18 +1163,43 @@ class AFKOptimizerApp:
         else:
             messagebox.showwarning("Quyền quản trị", "Không thể mở lại bằng quyền quản trị vì hộp thoại UAC đã bị hủy.")
 
-    def _append_log(self, text: str) -> None:
-        self.txt_log.configure(state=tk.NORMAL)
-        self.txt_log.insert(tk.END, text + "\n")
-        self.txt_log.see(tk.END)
-        self.txt_log.configure(state=tk.DISABLED)
-        short = text if len(text) <= 84 else text[:81] + "..."
+    def _set_last_event(self, text: str) -> None:
+        clean = text.strip()
+        short = clean if len(clean) <= 84 else clean[:81] + "..."
         self.lbl_last_event.config(text=short)
 
+    def _reload_log_from_file(self, force: bool = False) -> None:
+        sig = get_log_file_signature()
+        if not force and sig == self._log_file_sig:
+            return
+        self._log_file_sig = sig
+        content = read_log_file()
+        self.txt_log.configure(state=tk.NORMAL)
+        self.txt_log.delete("1.0", tk.END)
+        if content:
+            self.txt_log.insert(tk.END, content)
+            self.txt_log.see(tk.END)
+            last_lines = [ln for ln in content.splitlines() if ln.strip()]
+            if last_lines:
+                self._set_last_event(last_lines[-1])
+        self.txt_log.configure(state=tk.DISABLED)
+
+    def _append_log(self, text: str, persist: bool = True) -> None:
+        line = append_log(text) if persist else text
+        self._log_file_sig = get_log_file_signature()
+        self.txt_log.configure(state=tk.NORMAL)
+        self.txt_log.insert(tk.END, line + "\n")
+        self.txt_log.see(tk.END)
+        self.txt_log.configure(state=tk.DISABLED)
+        self._set_last_event(line)
+
     def _clear_log(self) -> None:
+        clear_log_file()
+        self._log_file_sig = get_log_file_signature()
         self.txt_log.configure(state=tk.NORMAL)
         self.txt_log.delete("1.0", tk.END)
         self.txt_log.configure(state=tk.DISABLED)
+        self._set_last_event("")
 
     # ------------------------------------------------------------------
     # Telemetry Loop
@@ -1176,7 +1212,7 @@ class AFKOptimizerApp:
                 t = read_telemetry(self.config.target_process_name)
                 if tick % 3 == 0 and self.engine.is_afk_active():
                     self.engine.reapply_process_if_active(
-                        log_cb=lambda l: self.root.after(0, lambda line=l: self._append_log(line))
+                        log_cb=lambda l: self.root.after(0, lambda line=l: self._append_log(line, persist=False))
                     )
                 self.root.after(0, lambda data=t: self._update_telemetry_ui(data))
             except Exception:

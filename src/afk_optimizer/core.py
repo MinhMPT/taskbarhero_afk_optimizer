@@ -385,15 +385,45 @@ def _run_ps(script: str, timeout: int = 15) -> tuple[int, str, str]:
 
 
 def append_log(message: str) -> str:
-    ts = datetime.now().strftime("%H:%M:%S")
-    line = f"[{ts}] {message}"
+    line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {message}"
     try:
         LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with LOG_FILE.open("a", encoding="utf-8") as fh:
-            fh.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {message}\n")
+            fh.write(line + "\n")
     except Exception:
         pass
     return line
+
+
+def get_log_file_signature() -> tuple[int, int]:
+    """Return (mtime_ns, size_bytes) of LOG_FILE for lightweight change detection."""
+    try:
+        st = LOG_FILE.stat()
+        return int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+def read_log_file(max_lines: int = 1000) -> str:
+    """Read existing log history from LOG_FILE (up to the latest max_lines)."""
+    try:
+        if not LOG_FILE.exists():
+            return ""
+        lines = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+        if max_lines > 0 and len(lines) > max_lines:
+            lines = lines[-max_lines:]
+        return "\n".join(lines) + ("\n" if lines else "")
+    except Exception:
+        return ""
+
+
+def clear_log_file() -> None:
+    """Truncate LOG_FILE cleanly."""
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LOG_FILE.write_text("", encoding="utf-8")
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------

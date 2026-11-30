@@ -115,6 +115,43 @@ class DesktopGuiTests(unittest.TestCase):
                 gui.stop_event.set()
                 root.destroy()
 
+    def test_log_autoload_on_startup_live_sync_and_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            log_path = td_path / "afk_optimizer.log"
+            log_path.write_text(
+                "[2026-11-30 06:51:28] Đã khôi phục 100% trạng thái ban đầu\n"
+                "[2026-11-30 06:51:33] Đã lên lịch tắt máy an toàn sau 30 giây\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(core, "CONFIG_FILE", td_path / "config.json"), \
+                 mock.patch.object(core, "BACKUP_FILE", td_path / "state_backup.json"), \
+                 mock.patch.object(core, "LOG_FILE", log_path), \
+                 mock.patch.object(ui, "read_telemetry", return_value={}):
+                root = tk.Tk()
+                root.withdraw()
+                gui = ui.AFKOptimizerApp(root)
+
+                # Must immediately show full existing log file contents on open
+                shown = gui.txt_log.get("1.0", tk.END)
+                self.assertIn("06:51:28", shown)
+                self.assertIn("06:51:33", shown)
+                self.assertIn("06:51:33", gui.lbl_last_event.cget("text"))
+
+                # External append (e.g. from CLI script) must sync automatically
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write("[2026-11-30 10:40:00] External CLI update\n")
+                gui._reload_log_from_file()
+                self.assertIn("External CLI update", gui.txt_log.get("1.0", tk.END))
+
+                # Clear button must truncate both UI and log file
+                gui._clear_log()
+                self.assertEqual(gui.txt_log.get("1.0", tk.END).strip(), "")
+                self.assertEqual(log_path.read_text(encoding="utf-8"), "")
+
+                gui.stop_event.set()
+                root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

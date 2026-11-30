@@ -132,6 +132,24 @@ class DisplayAndMacroHelpersTests(unittest.TestCase):
         self.assertNotIn("3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e", src)
         self.assertNotIn("7516b95f-f776-4464-8c53-06167f40cc99", src)
 
+    def test_log_file_append_read_signature_and_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "afk_optimizer.log"
+            with mock.patch.object(core, "LOG_FILE", log_path):
+                self.assertEqual(core.read_log_file(), "")
+                self.assertEqual(core.get_log_file_signature(), (0, 0))
+
+                core.append_log("Line 1")
+                core.append_log("Line 2")
+                content = core.read_log_file()
+                self.assertIn("Line 1", content)
+                self.assertIn("Line 2", content)
+                self.assertGreater(core.get_log_file_signature()[1], 0)
+                self.assertEqual(len(core.read_log_file(max_lines=1).splitlines()), 1)
+
+                core.clear_log_file()
+                self.assertEqual(core.read_log_file(), "")
+
 
 class OptimizerEngineTests(unittest.TestCase):
     def _base_patches(self, td_path: Path, events: list[str]) -> list[mock._patch]:
