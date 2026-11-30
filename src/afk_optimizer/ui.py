@@ -83,8 +83,8 @@ class AFKOptimizerApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Taskbar Hero AFK Optimizer")
-        self.root.geometry("980x730")
-        self.root.minsize(880, 680)
+        self.root.geometry("980x765")
+        self.root.minsize(880, 710)
         self.root.configure(bg=STAGE_BG)
         _apply_win11_titlebar(self.root)
 
@@ -115,9 +115,11 @@ class AFKOptimizerApp:
         self.var_gpu_lock = tk.BooleanVar(value=self.config.enable_gpu_clock_lock)
         self.var_gpu_max_mhz = tk.IntVar(value=self.config.gpu_max_clock_mhz)
 
+        self.var_display_mode = tk.StringVar(value=self.config.display_profile_mode)
         self.var_refresh_drop = tk.BooleanVar(value=self.config.enable_refresh_rate_drop)
         self.var_brightness_drop = tk.BooleanVar(value=self.config.enable_brightness_drop)
         self.var_brightness_val = tk.IntVar(value=self.config.target_brightness_percent)
+        self.var_ext_standby = tk.BooleanVar(value=self.config.enable_external_standby_on_afk)
 
         self.var_stop_lively = tk.BooleanVar(value=self.config.enable_stop_lively)
         self.var_stop_discord = tk.BooleanVar(value=self.config.enable_stop_discord)
@@ -264,6 +266,7 @@ class AFKOptimizerApp:
             ("gpu_vram", "Bộ nhớ VRAM"),
             ("cpu_perf", "Xung nhịp CPU"),
             ("game_state", "TaskBarHero"),
+            ("display_out", "Ngõ ra hình"),
             ("display_hz", "Màn hình"),
             ("power_plan", "Chế độ nguồn"),
             ("battery", "Pin"),
@@ -653,7 +656,48 @@ class AFKOptimizerApp:
         sc_gpu.pack(side=tk.RIGHT, padx=(4, 4))
         self._setting_tk_widgets.append(sc_gpu)
 
-        # Setting 4: Display
+        # Setting 4a: Display Profile (Auto / Laptop / External) + Soft Standby
+        dm_row = tk.Frame(page, bg=STAGE_BG, pady=7)
+        dm_row.pack(fill=tk.X)
+        dm_left = tk.Frame(dm_row, bg=STAGE_BG)
+        dm_left.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        tk.Label(dm_left, text="Chế độ màn hình", font=("Segoe UI", 10, "bold"), fg=INK_PRIMARY, bg=STAGE_BG, anchor="w").pack(anchor="w")
+        tk.Label(
+            dm_left,
+            text="Tự nhận diện màn laptop hay màn rời HDMI/DisplayPort; tùy chọn đưa màn rời vào Standby mềm.",
+            font=("Segoe UI", 9),
+            fg=INK_MUTED,
+            bg=STAGE_BG,
+            anchor="w",
+            wraplength=340,
+            justify=tk.LEFT,
+        ).pack(anchor="w", pady=(1, 0))
+
+        dm_right = tk.Frame(dm_row, bg=STAGE_BG)
+        dm_right.pack(side=tk.RIGHT)
+        sw_sb = ToggleSwitch(dm_right, self.var_ext_standby, command=self._save_config, parent_bg=STAGE_BG)
+        sw_sb.pack(side=tk.RIGHT, padx=(6, 0))
+        self._setting_switches.append(sw_sb)
+        tk.Label(dm_right, text="Standby màn rời", font=("Segoe UI", 9), fg=INK_SECONDARY, bg=STAGE_BG).pack(side=tk.RIGHT, padx=(10, 4))
+        for val, lbl in [("external", "Màn rời"), ("laptop", "Laptop"), ("auto", "Tự động")]:
+            rb = tk.Radiobutton(
+                dm_right,
+                text=lbl,
+                variable=self.var_display_mode,
+                value=val,
+                font=("Segoe UI", 9),
+                fg=INK_PRIMARY,
+                bg=STAGE_BG,
+                activebackground=STAGE_BG,
+                activeforeground=INK_PRIMARY,
+                selectcolor=INPUT_BG,
+                command=self._save_config,
+            )
+            rb.pack(side=tk.RIGHT, padx=(4, 0))
+            self._setting_tk_widgets.append(rb)
+        self._divider(page, pady=(2, 2))
+
+        # Setting 4b: Display Refresh Rate & Brightness
         r4 = self._make_flat_setting(
             page,
             "Hạ tần số quét và độ sáng màn hình",
@@ -818,9 +862,11 @@ class AFKOptimizerApp:
         self.config.enable_ecoqos = bool(self.var_ecoqos.get())
         self.config.enable_gpu_clock_lock = bool(self.var_gpu_lock.get())
         self.config.gpu_max_clock_mhz = int(self.var_gpu_max_mhz.get())
+        self.config.display_profile_mode = str(self.var_display_mode.get())
         self.config.enable_refresh_rate_drop = bool(self.var_refresh_drop.get())
         self.config.enable_brightness_drop = bool(self.var_brightness_drop.get())
         self.config.target_brightness_percent = int(self.var_brightness_val.get())
+        self.config.enable_external_standby_on_afk = bool(self.var_ext_standby.get())
         self.config.enable_stop_lively = bool(self.var_stop_lively.get())
         self.config.enable_stop_discord = bool(self.var_stop_discord.get())
         self.config.enable_stop_edge = bool(self.var_stop_edge.get())
@@ -844,11 +890,13 @@ class AFKOptimizerApp:
             since = backup.get("activated_at", "")
             orig_plan = backup.get("original_power_scheme_name", "Balanced")
             orig_hz = (backup.get("original_display") or {}).get("refresh_rate", 180)
-            orig_br = backup.get("original_brightness", 100)
+            orig_br = backup.get("original_brightness")
+            prof_lbl = (backup.get("original_display_profile") or {}).get("label", "Màn hình")
+            br_part = f", độ sáng {orig_br}%" if orig_br is not None else ""
             self.lbl_rail_status.config(text="Đang bật chế độ treo máy", fg=ACCENT_AMBER)
             self.lbl_hero_title.config(text="Chế độ treo máy đang bật", fg=INK_PRIMARY)
             self.lbl_hero_desc.config(
-                text=f"Kích hoạt lúc {since}. Khi tắt sẽ khôi phục {orig_plan}, {orig_hz} Hz, độ sáng {orig_br}% và mở khóa GPU.",
+                text=f"Kích hoạt lúc {since} ({prof_lbl}). Khi tắt sẽ khôi phục {orig_plan}, {orig_hz} Hz{br_part} và mở khóa GPU.",
                 fg=ACCENT_AMBER,
             )
             self.btn_master.set_style(
@@ -1177,6 +1225,15 @@ class AFKOptimizerApp:
             )
         else:
             self.metric_labels["game_state"].config(text="Chưa mở", fg=INK_MUTED)
+
+        prof = t.get("display_profile")
+        if isinstance(prof, dict) and prof.get("label"):
+            self.metric_labels["display_out"].config(
+                text=str(prof["label"]),
+                fg=ACCENT_BLUE if prof.get("mode") == "external_only" else INK_PRIMARY,
+            )
+        else:
+            self.metric_labels["display_out"].config(text="—", fg=INK_MUTED)
 
         hz = t.get("display_hz")
         br = t.get("brightness_pct")

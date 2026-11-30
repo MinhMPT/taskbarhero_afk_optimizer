@@ -27,7 +27,7 @@ Dù **Taskbar Hero** là game pixel treo trên thanh Taskbar, game chạy trên 
 | **Giới hạn hiệu năng CPU** | Tạo Power Plan riêng (`TaskbarHero AFK`) nhân bản từ plan gốc, tắt Turbo Boost (`PERFBOOSTMODE = 0`), giới hạn Max CPU (`35%–75%`, mặc định `50%`). **Giữ nguyên thời gian chờ màn hình khi sạc (AC) và hành động đóng nắp.** | Trả về đúng Power Plan gốc (ví dụ `Balanced`). |
 | **Chạy game trên nhân tiết kiệm** | Tự đọc cấu trúc nhân tiết kiệm (**E-Core**) qua Win32 API `GetSystemCpuSetInformation`, ghim `TaskBarHero.exe` sang E-Core, hạ Priority `Below Normal` và bật **EcoQoS** (Windows 11). | Trả về Affinity Mask đầy đủ, Priority gốc và tắt EcoQoS. |
 | **Giới hạn xung nhịp GPU NVIDIA** | Khóa trần xung GPU qua `nvidia-smi -lgc 180,<max>` (mặc định `480 MHz`, yêu cầu quyền quản trị) để hạ mạnh nhiệt độ và công suất. | Mở khóa hoàn toàn (`nvidia-smi -rgc`) về xung boost mặc định hãng. |
-| **Tần số quét và độ sáng màn hình** | Hạ tần số quét xuống **`60 Hz`** (không thay đổi độ phân giải hay DPI nên không lệch tọa độ Macro) và giảm độ sáng (`0%–30%`). **Không thay đổi timeout màn hình AC.** | Khôi phục chính xác tần số quét gốc (vd `180 Hz`) và độ sáng gốc. |
+| **Tần số quét và độ sáng màn hình** | **Tự động nhận diện** màn laptop hay chỉ màn hình rời (`HDMI` / `DisplayPort`). Hạ tần số quét xuống **`60 Hz`** (không đổi độ phân giải/DPI nên không lệch tọa độ Macro); tự giảm độ sáng trên màn laptop hoặc hỗ trợ tùy chọn **Standby mềm** trên màn rời mà **không thay đổi timeout màn hình AC**. | Khôi phục chính xác tần số quét gốc (vd `180 Hz` / `240 Hz`, tự chọn mức cao nhất nếu bạn đã cắm/rút màn rời giữa chừng) và độ sáng gốc. |
 | **Tạm đóng ứng dụng chạy nền** | Tự tạm tắt **Lively Wallpaper** (mặc định bật) và tùy chọn `Discord` / `Microsoft Edge`. Luôn giữ nguyên phần mềm điều khiển từ xa như `DeskIn`. | Tự mở lại đúng những ứng dụng đang chạy trước đó. |
 | **Giữ máy tỉnh và cảnh báo nhiệt** | Bật cờ `ES_SYSTEM_REQUIRED` chống Windows Modern Standby S0 tự ngủ khi gập nắp. Hiển thị thanh nhiệt độ GPU trực tiếp kèm ngưỡng cảnh báo tùy chỉnh. | Nhả cờ `ES_SYSTEM_REQUIRED` (`ES_CONTINUOUS`). |
 | **Hẹn giờ, tự tắt Macro & tắt máy an toàn** | Hỗ trợ **Đếm ngược** (`2 / 4 / 6 / 8 / 12 giờ` hoặc tùy chỉnh) và **Đúng giờ** (`HH:MM`). Đến giờ sẽ thực hiện tuần tự: **Dừng Macro → Khôi phục hệ thống → Đóng nhẹ `TaskBarHero.exe` để lưu game → Tắt máy Windows an toàn sau 30 giây** (có nút **Hủy tắt máy**). | Tự động hủy hẹn giờ nếu bạn khôi phục thủ công sớm. |
@@ -105,7 +105,10 @@ taskbarhero_afk_optimizer/
 │   ├── afk_on.bat               # Shortcut 1-click quyền Admin: bật chế độ treo máy
 │   └── afk_off.bat              # Shortcut 1-click quyền Admin: khôi phục ban đầu
 ├── tests/
-│   └── test_optimizer.py        # Bộ unit test khôi phục, thứ tự tắt máy & GUI smoke test
+│   ├── test_core.py             # Kiểm thử lõi tối ưu, khôi phục, màn rời & tắt máy an toàn
+│   ├── test_cli.py              # Kiểm thử giao diện dòng lệnh (`on`, `off`, `status`)
+│   ├── test_widgets.py          # Kiểm thử các thành phần giao diện WinUI
+│   └── test_ui.py               # Kiểm thử cửa sổ chính, hẹn giờ, macro & telemetry
 ├── data/                        # (Đã gitignore) Lưu cục bộ config.json, state_backup.json, log
 ├── Start_AFK_Optimizer.bat      # Launcher chính 1-click quyền Admin cho GUI
 ├── pyproject.toml               # Cấu hình package chuẩn Python src-layout

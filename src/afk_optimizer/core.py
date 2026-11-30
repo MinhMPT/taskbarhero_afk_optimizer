@@ -75,6 +75,23 @@ ENUM_CURRENT_SETTINGS = -1
 DISP_CHANGE_SUCCESSFUL = 0
 DISP_CHANGE_RESTART = 1
 
+HWND_BROADCAST = 0xFFFF
+WM_SYSCOMMAND = 0x0112
+SC_MONITORPOWER = 0xF170
+SMTO_ABORTIFHUNG = 0x0002
+
+VIDEO_TECH_LABELS = {
+    0: "VGA",
+    4: "DVI",
+    5: "HDMI",
+    10: "DisplayPort",
+    11: "eDP",
+    13: "UDI nội bộ",
+    15: "Không dây",
+    2147483648: "Màn hình tích hợp",
+}
+INTERNAL_VIDEO_TECHS = {11, 13, 2147483648}
+
 LIVELY_STORE_AUMID = "12030rocksdanister.LivelyWallpaper_97hta09mmv6hy!App"
 
 CREATE_NO_WINDOW = 0x08000000
@@ -203,6 +220,17 @@ user32.ChangeDisplaySettingsW.argtypes = [
 ]
 user32.ChangeDisplaySettingsW.restype = wintypes.LONG
 
+user32.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+
 
 # ---------------------------------------------------------------------------
 # Configuration Dataclass
@@ -227,10 +255,12 @@ class OptimizerConfig:
     gpu_max_clock_mhz: int = 480     # 300 - 900 MHz
 
     # Layer 4: Display (Refresh Rate + Brightness ONLY; NEVER touches AC display timeout!)
+    display_profile_mode: str = "auto"   # "auto", "laptop", or "external"
     enable_refresh_rate_drop: bool = True
     target_refresh_rate_hz: int = 60
     enable_brightness_drop: bool = True
     target_brightness_percent: int = 5
+    enable_external_standby_on_afk: bool = False  # Soft-standby external display without HPD disconnect
 
     # Layer 5: Background GPU Apps
     enable_stop_lively: bool = True
@@ -460,7 +490,7 @@ def get_supported_refresh_rates(width: int, height: int) -> list[int]:
     return sorted(rates)
 
 
-def set_display_refresh_rate(target_hz: int) -> tuple[bool, str]:
+def set_display_refresh_rate(target_hz: int, prefer_highest_fallback: bool = False) -> tuple[bool, str]:
     dm = DEVMODEW()
     dm.dmSize = ctypes.sizeof(DEVMODEW)
     if not user32.EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
@@ -472,22 +502,112 @@ def set_display_refresh_rate(target_hz: int) -> tuple[bool, str]:
 
     supported = get_supported_refresh_rates(int(dm.dmPelsWidth), int(dm.dmPelsHeight))
     if target_hz not in supported:
-        # Pick closest supported rate >= target_hz, else lowest supported
-        candidates = [r for r in supported if r >= target_hz]
-        if candidates:
-            target_hz = candidates[0]
-        elif supported:
-            target_hz = supported[0]
-        else:
+        if not supported:
             return False, f"Không tìm thấy tần số quét hỗ trợ cho {dm.dmPelsWidth}x{dm.dmPelsHeight}."
+        if prefer_highest_fallback:
+            # Restoring after display changed (e.g. unplugged 240Hz external -> 180Hz laptop)
+            target_hz = supported[-1]
+        else:
+            candidates = [r for r in supported if r >= target_hz]
+            target_hz = candidates[0] if candidates else supported[0]
 
     dm.dmFields = DM_DISPLAYFREQUENCY
     dm.dmDisplayFrequency = target_hz
     # flags=0 => dynamic session change; auto-reverts to registry default on unexpected reboot!
     res = user32.ChangeDisplaySettingsW(ctypes.byref(dm), 0)
     if res in (DISP_CHANGE_SUCCESSFUL, DISP_CHANGE_RESTART):
-        return True, f"Đã đổi tần số quét: {current_hz} Hz → {target_hz} Hz."
+        return True, f"Đã đổi tần số quét: {current_hz} Hz -> {target_hz} Hz."
     return False, f"ChangeDisplaySettingsW thất bại (mã lỗi {res})."
+
+
+def parse_display_connections(tech_codes: list[int], brightness_available: bool = False) -> dict[str, Any]:
+    """Classify active displays into internal_only, external_only, or dual."""
+    internal_codes = [c for c in tech_codes if c in INTERNAL_VIDEO_TECHS]
+    external_codes = [c for c in tech_codes if c not in INTERNAL_VIDEO_TECHS]
+
+    has_internal = bool(internal_codes) or (brightness_available and not external_codes)
+    has_external = bool(external_codes)
+    ext_labels = [VIDEO_TECH_LABELS.get(c, "Màn rời") for c in external_codes]
+    ext_conn = ext_labels[0] if ext_labels else ""
+    external_is_dp = 10 in external_codes
+
+    if has_external and has_internal:
+        mode = "dual"
+        label = f"Đa màn hình ({ext_conn})" if ext_conn else "Đa màn hình"
+        conn = ext_conn or "eDP"
+    elif has_external:
+        mode = "external_only"
+        label = f"Màn rời ({ext_conn})" if ext_conn else "Chỉ màn hình rời"
+        conn = ext_conn or "External"
+    elif has_internal:
+        mode = "internal_only"
+        label = "Màn hình laptop"
+        conn = "eDP"
+    else:
+        mode = "unknown"
+        label = "Không rõ"
+        conn = ""
+
+    return {
+        "mode": mode,
+        "label": label,
+        "connection": conn,
+        "has_internal": has_internal,
+        "has_external": has_external,
+        "external_is_dp": external_is_dp,
+    }
+
+
+def detect_display_profile() -> dict[str, Any]:
+    """Detect whether system is currently using laptop panel, external monitor only, or dual displays."""
+    ps = (
+        "$p = Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorConnectionParams -ErrorAction SilentlyContinue "
+        "| Where-Object { $_.Active -eq $true } | ForEach-Object { [int64]$_.VideoOutputTechnology }; "
+        "$br = $null -ne (Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1); "
+        "@{ techs = @($p); has_br = $br } | ConvertTo-Json -Compress"
+    )
+    rc, out, _ = _run_ps(ps, timeout=8)
+    if rc == 0 and out:
+        try:
+            parsed = json.loads(out)
+            raw_techs = parsed.get("techs", [])
+            if isinstance(raw_techs, int):
+                raw_techs = [raw_techs]
+            techs = [int(t) for t in raw_techs if t is not None]
+            return parse_display_connections(techs, bool(parsed.get("has_br")))
+        except Exception:
+            pass
+    return parse_display_connections([], get_brightness() is not None)
+
+
+def resolve_effective_display_mode(config_mode: str, detected: dict[str, Any]) -> str:
+    """Resolve user setting ('auto', 'laptop', 'external') into effective mode."""
+    if config_mode == "external":
+        return "external_only"
+    if config_mode == "laptop":
+        return "internal_only"
+    return str(detected.get("mode") or "internal_only")
+
+
+def put_monitor_standby() -> tuple[bool, str]:
+    """
+    Put monitor(s) into soft standby via WM_SYSCOMMAND SC_MONITORPOWER=2 without
+    modifying Windows AC display timeout (VIDEOIDLE) and without triggering
+    DisplayPort/HDMI hardware disconnect (HPD).
+    """
+    result = ctypes.c_size_t(0)
+    ok = user32.SendMessageTimeoutW(
+        HWND_BROADCAST,
+        WM_SYSCOMMAND,
+        SC_MONITORPOWER,
+        2,
+        SMTO_ABORTIFHUNG,
+        2000,
+        ctypes.byref(result),
+    )
+    if ok:
+        return True, "Đã đưa màn hình vào chế độ ngủ (Standby) mà không ngắt kết nối cổng hình."
+    return False, "Không gửi được tín hiệu Standby cho màn hình."
 
 
 def get_brightness() -> Optional[int]:
@@ -877,6 +997,7 @@ def read_telemetry(target_process_name: str = "TaskBarHero.exe") -> dict[str, An
         "tbh_cpu_thread_pct": None,
         "display_hz": None,
         "display_res": "N/A",
+        "display_profile": None,
         "brightness_pct": None,
         "power_plan_name": "N/A",
         "battery_pct": None,
@@ -954,6 +1075,8 @@ if ($pp) {{
 }}
 $br = Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($br) {{ $res.brightness_pct = [int]$br.CurrentBrightness }}
+$conns = Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorConnectionParams -ErrorAction SilentlyContinue | Where-Object {{ $_.Active -eq $true }} | ForEach-Object {{ [int64]$_.VideoOutputTechnology }}
+$res.display_techs = @($conns)
 $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($bat) {{ $res.battery_pct = [int]$bat.EstimatedChargeRemaining }}
 $bf = Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -966,9 +1089,14 @@ $res | ConvertTo-Json -Compress
     if rc == 0 and out:
         try:
             parsed = json.loads(out)
+            raw_techs = parsed.pop("display_techs", [])
+            if isinstance(raw_techs, int):
+                raw_techs = [raw_techs]
+            techs = [int(t) for t in raw_techs if t is not None]
             for k, v in parsed.items():
                 if k in data:
                     data[k] = v
+            data["display_profile"] = parse_display_connections(techs, data["brightness_pct"] is not None)
         except Exception:
             pass
 
@@ -1015,6 +1143,8 @@ class AFKOptimizerEngine:
         orig_guid, orig_plan_name = get_active_power_scheme()
         orig_display = get_current_display_mode()
         orig_brightness = get_brightness()
+        detected_profile = detect_display_profile()
+        effective_display_mode = resolve_effective_display_mode(cfg.display_profile_mode, detected_profile)
         tbh_procs = find_processes_by_name(cfg.target_process_name)
         tbh_snapshots: list[dict[str, int]] = []
         for p in tbh_procs:
@@ -1029,6 +1159,8 @@ class AFKOptimizerEngine:
             "original_power_scheme_name": orig_plan_name,
             "afk_power_scheme_guid": None,
             "original_display": orig_display,
+            "original_display_profile": detected_profile,
+            "effective_display_mode": effective_display_mode,
             "original_brightness": orig_brightness,
             "taskbarhero_original": tbh_snapshots,
             "gpu_clocks_locked": False,
@@ -1040,14 +1172,15 @@ class AFKOptimizerEngine:
                 "gpu_clocks": False,
                 "refresh_rate": False,
                 "brightness": False,
+                "external_standby": False,
             },
         }
         # Persist snapshot immediately so even an interruption can restore cleanly
         _atomic_write_json(BACKUP_FILE, backup)
         emit(
-            f"Đã lưu trạng thái gốc: Plan='{orig_plan_name}', "
-            f"Màn hình={orig_display['refresh_rate'] if orig_display else '?'}Hz, "
-            f"Độ sáng={orig_brightness if orig_brightness is not None else '?'}%."
+            f"Đã lưu trạng thái gốc: Ngõ ra='{detected_profile['label']}', Plan='{orig_plan_name}', "
+            f"Màn hình={orig_display['refresh_rate'] if orig_display else '?'} Hz"
+            + (f", Độ sáng={orig_brightness}%." if orig_brightness is not None else " (màn rời).")
         )
 
         # Layer 1: Dedicated AFK CPU Power Plan (VIDEOIDLE & LIDACTION untouched!)
@@ -1094,13 +1227,23 @@ class AFKOptimizerEngine:
         else:
             emit("Bỏ qua khóa xung GPU.")
 
-        # Layer 4: Refresh Rate & Brightness (NEVER touches AC Display Timeout!)
+        # Layer 4: Refresh Rate & Brightness (adapts cleanly to Laptop vs External Monitor!)
         if cfg.enable_refresh_rate_drop and orig_display:
-            ok, msg = set_display_refresh_rate(cfg.target_refresh_rate_hz)
+            ok, msg = set_display_refresh_rate(cfg.target_refresh_rate_hz, prefer_highest_fallback=False)
             backup["applied"]["refresh_rate"] = ok
             emit(msg)
 
-        if cfg.enable_brightness_drop and orig_brightness is not None:
+        if effective_display_mode == "external_only":
+            emit(
+                f"Chế độ {detected_profile['label']}: bỏ qua độ sáng WMI màn laptop "
+                "(đèn nền màn laptop đã tắt khi gập nắp)."
+            )
+            if detected_profile.get("external_is_dp"):
+                emit(
+                    "Lưu ý DisplayPort: bấm tắt nút nguồn cứng có thể làm ngắt tín hiệu HPD; "
+                    "nên bật tùy chọn Standby mềm trong Cài đặt."
+                )
+        elif cfg.enable_brightness_drop and orig_brightness is not None:
             ok, msg = set_brightness(cfg.target_brightness_percent)
             backup["applied"]["brightness"] = ok
             emit(msg)
@@ -1128,8 +1271,17 @@ class AFKOptimizerEngine:
                 backup["keep_awake_set"] = True
                 emit("Đã bật chống Sleep hệ thống (ES_SYSTEM_REQUIRED).")
 
+        # Optional soft Standby for external monitor (avoids DisplayPort/HDMI power-button disconnect)
+        if effective_display_mode == "external_only" and cfg.enable_external_standby_on_afk:
+            ok_sb, msg_sb = put_monitor_standby()
+            backup["applied"]["external_standby"] = ok_sb
+            emit(msg_sb)
+
         _atomic_write_json(BACKUP_FILE, backup)
-        emit("=== HOÀN TẤT BẬT AFK MODE — BẠN CÓ THỂ ĐÓNG NẮP MÁY AN TOÀN ===")
+        if effective_display_mode == "external_only":
+            emit("=== HOÀN TẤT BẬT AFK MODE (CHẾ ĐỘ MÀN RỜI) — BẠN CÓ THỂ TẮT MÀN HÌNH RỜI AN TOÀN ===")
+        else:
+            emit("=== HOÀN TẤT BẬT AFK MODE — BẠN CÓ THỂ ĐÓNG NẮP MÁY AN TOÀN ===")
         return True, logs
 
     def disable_afk(
@@ -1206,17 +1358,20 @@ class AFKOptimizerEngine:
                 if ok:
                     emit(f"Khôi phục tiến trình hiện tại: {msg}")
 
-        # 5. Restore Display Refresh Rate
+        # 5. Restore Display Refresh Rate (smart fallback to highest Hz if monitor changed!)
         orig_display = backup.get("original_display")
         if applied.get("refresh_rate") and orig_display and orig_display.get("refresh_rate"):
-            _, msg = set_display_refresh_rate(int(orig_display["refresh_rate"]))
+            _, msg = set_display_refresh_rate(int(orig_display["refresh_rate"]), prefer_highest_fallback=True)
             emit(msg)
 
-        # 6. Restore Brightness
+        # 6. Restore Brightness (only if internal panel brightness is currently available)
         orig_brightness = backup.get("original_brightness")
         if applied.get("brightness") and orig_brightness is not None:
-            _, msg = set_brightness(int(orig_brightness))
-            emit(msg)
+            if get_brightness() is not None:
+                _, msg = set_brightness(int(orig_brightness))
+                emit(msg)
+            else:
+                emit("Bỏ qua khôi phục độ sáng WMI vì hiện đang dùng màn hình rời.")
 
         # 7. Restart stopped background apps (skip if shutting down immediately)
         if restart_stopped_apps:
