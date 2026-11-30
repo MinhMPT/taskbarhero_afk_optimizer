@@ -1,0 +1,56 @@
+# =============================================================================
+# Local Runtime Data, Personal Config & Logs (NEVER commit to public repo)
+# =============================================================================
+data/
+config.json
+state_backup.json
+*.log
+*.tmp
+*.bak
+*.backup
+
+# Local AI / Design Reference Notes (keep locally, do not publish upstream)
+SKILL.md
+
+# Secrets & Environment Variables
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+secrets.*
+credentials.*
+
+# =============================================================================
+# Python Cache, Virtual Environments & Build Artifacts
+# =============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+ENV/
+build/
+dist/
+*.egg-info/
+*.spec
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# =============================================================================
+# IDE, Editor & OS Clutter
+# =============================================================================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store

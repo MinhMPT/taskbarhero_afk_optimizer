@@ -1,0 +1,1327 @@
+"""
+Core optimization & exact state-restoration engine for Taskbar Hero AFK Optimizer.
+
+Designed for Windows 10/11 laptops (including Intel Hybrid P/E-Core CPUs and
+NVIDIA discrete GPUs) to keep temperatures, fan wear, and power consumption low
+during long AFK sessions.
+
+Safety Guarantees:
+1. Never modifies the user's original Power Plan; clones it to a dedicated
+   'TaskbarHero AFK' plan so Lid Close Action and AC Display Timeout remain untouched.
+2. Saves an atomic snapshot (state_backup.json) BEFORE applying any change, and never
+   overwrites an active backup if AFK Mode is already enabled.
+3. Every change has an exact inverse restore step. Uses non-permanent flags where
+   possible (e.g., ChangeDisplaySettingsW(..., 0), nvidia-smi -lgc) so even an
+   unexpected reboot safely reverts hardware to factory defaults.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field, asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+
+# ---------------------------------------------------------------------------
+# Paths & Constants
+# ---------------------------------------------------------------------------
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = PROJECT_ROOT / "src"
+DATA_DIR = PROJECT_ROOT / "data"
+CONFIG_FILE = DATA_DIR / "config.json"
+BACKUP_FILE = DATA_DIR / "state_backup.json"
+LOG_FILE = DATA_DIR / "afk_optimizer.log"
+
+AFK_PLAN_NAME = "TaskbarHero AFK"
+
+# Windows Power Management GUIDs
+SUB_PROCESSOR = "54533251-82be-4824-96c1-47b60b740d00"
+GUID_PERFBOOSTMODE = "be337238-0d82-4146-a960-4f3749d470c7"
+GUID_PROCTHROTTLEMAX = "bc5038f7-23e0-4960-96da-33abaf5935ec"
+GUID_PROCTHROTTLEMIN = "893dee8e-2bef-41e0-89c6-b55d0929964c"
+GUID_PERFEPP = "36687f9e-e3a5-4dbf-b1dc-15eb381c6863"
+GUID_PERFEPP1 = "36687f9e-e3a5-4dbf-b1dc-15eb381c6864"
+
+# Process access & Win32 constants
+PROCESS_SET_INFORMATION = 0x0200
+PROCESS_QUERY_INFORMATION = 0x0400
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+IDLE_PRIORITY_CLASS = 0x00000040
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+NORMAL_PRIORITY_CLASS = 0x00000020
+ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
+HIGH_PRIORITY_CLASS = 0x00000080
+
+PROCESS_POWER_THROTTLING_INFO = 4
+PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
+PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+
+DM_DISPLAYFREQUENCY = 0x00400000
+ENUM_CURRENT_SETTINGS = -1
+DISP_CHANGE_SUCCESSFUL = 0
+DISP_CHANGE_RESTART = 1
+
+LIVELY_STORE_AUMID = "12030rocksdanister.LivelyWallpaper_97hta09mmv6hy!App"
+
+CREATE_NO_WINDOW = 0x08000000
+
+
+# ---------------------------------------------------------------------------
+# Win32 Structures & API Bindings (64-bit safe)
+# ---------------------------------------------------------------------------
+
+class SYSTEM_CPU_SET_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("Size", wintypes.DWORD),
+        ("Type", wintypes.DWORD),
+        ("Id", wintypes.DWORD),
+        ("Group", wintypes.WORD),
+        ("LogicalProcessorIndex", wintypes.BYTE),
+        ("CoreIndex", wintypes.BYTE),
+        ("LastLevelCacheIndex", wintypes.BYTE),
+        ("NumaNodeIndex", wintypes.BYTE),
+        ("EfficiencyClass", wintypes.BYTE),
+        ("AllFlags", wintypes.BYTE),
+        ("Reserved", wintypes.DWORD),
+        ("AllocationTag", ctypes.c_uint64),
+    ]
+
+
+class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+    _fields_ = [
+        ("Version", wintypes.ULONG),
+        ("ControlMask", wintypes.ULONG),
+        ("StateMask", wintypes.ULONG),
+    ]
+
+
+class DEVMODEW(ctypes.Structure):
+    _fields_ = [
+        ("dmDeviceName", wintypes.WCHAR * 32),
+        ("dmSpecVersion", wintypes.WORD),
+        ("dmDriverVersion", wintypes.WORD),
+        ("dmSize", wintypes.WORD),
+        ("dmDriverExtra", wintypes.WORD),
+        ("dmFields", wintypes.DWORD),
+        ("dmPositionX", wintypes.LONG),
+        ("dmPositionY", wintypes.LONG),
+        ("dmDisplayOrientation", wintypes.DWORD),
+        ("dmDisplayFixedOutput", wintypes.DWORD),
+        ("dmColor", ctypes.c_short),
+        ("dmDuplex", ctypes.c_short),
+        ("dmYResolution", ctypes.c_short),
+        ("dmTTOption", ctypes.c_short),
+        ("dmCollate", ctypes.c_short),
+        ("dmFormName", wintypes.WCHAR * 32),
+        ("dmLogPixels", wintypes.WORD),
+        ("dmBitsPerPel", wintypes.DWORD),
+        ("dmPelsWidth", wintypes.DWORD),
+        ("dmPelsHeight", wintypes.DWORD),
+        ("dmDisplayFlags", wintypes.DWORD),
+        ("dmDisplayFrequency", wintypes.DWORD),
+        ("dmICMMethod", wintypes.DWORD),
+        ("dmICMIntent", wintypes.DWORD),
+        ("dmMediaType", wintypes.DWORD),
+        ("dmDitherType", wintypes.DWORD),
+        ("dmReserved1", wintypes.DWORD),
+        ("dmReserved2", wintypes.DWORD),
+        ("dmPanningWidth", wintypes.DWORD),
+        ("dmPanningHeight", wintypes.DWORD),
+    ]
+
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+kernel32.GetPriorityClass.argtypes = [wintypes.HANDLE]
+kernel32.GetPriorityClass.restype = wintypes.DWORD
+
+kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.SetPriorityClass.restype = wintypes.BOOL
+
+kernel32.GetProcessAffinityMask.argtypes = [
+    wintypes.HANDLE,
+    ctypes.POINTER(ctypes.c_size_t),
+    ctypes.POINTER(ctypes.c_size_t),
+]
+kernel32.GetProcessAffinityMask.restype = wintypes.BOOL
+
+kernel32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+kernel32.SetProcessAffinityMask.restype = wintypes.BOOL
+
+kernel32.SetProcessInformation.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+]
+kernel32.SetProcessInformation.restype = wintypes.BOOL
+
+kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+
+kernel32.GetSystemCpuSetInformation.argtypes = [
+    ctypes.c_void_p,
+    wintypes.ULONG,
+    ctypes.POINTER(wintypes.ULONG),
+    wintypes.HANDLE,
+    wintypes.ULONG,
+]
+kernel32.GetSystemCpuSetInformation.restype = wintypes.BOOL
+
+user32.EnumDisplaySettingsW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    ctypes.POINTER(DEVMODEW),
+]
+user32.EnumDisplaySettingsW.restype = wintypes.BOOL
+
+user32.ChangeDisplaySettingsW.argtypes = [
+    ctypes.POINTER(DEVMODEW),
+    wintypes.DWORD,
+]
+user32.ChangeDisplaySettingsW.restype = wintypes.LONG
+
+
+# ---------------------------------------------------------------------------
+# Configuration Dataclass
+# ---------------------------------------------------------------------------
+
+@dataclass
+class OptimizerConfig:
+    target_process_name: str = "TaskBarHero.exe"
+
+    # Layer 1: CPU Power Plan
+    enable_cpu_power_plan: bool = True
+    cpu_max_state_percent: int = 50  # 35 - 75% (Turbo Boost is disabled)
+
+    # Layer 2: TaskBarHero Process (E-Cores + EcoQoS + Priority)
+    enable_process_optimize: bool = True
+    ecore_count: int = 4             # Number of E-cores assigned (2 - 8)
+    enable_ecoqos: bool = True
+
+    # Layer 3: GPU Clock Limit (NVIDIA GPU)
+    enable_gpu_clock_lock: bool = True
+    gpu_min_clock_mhz: int = 180
+    gpu_max_clock_mhz: int = 480     # 300 - 900 MHz
+
+    # Layer 4: Display (Refresh Rate + Brightness ONLY; NEVER touches AC display timeout!)
+    enable_refresh_rate_drop: bool = True
+    target_refresh_rate_hz: int = 60
+    enable_brightness_drop: bool = True
+    target_brightness_percent: int = 5
+
+    # Layer 5: Background GPU Apps
+    enable_stop_lively: bool = True
+    enable_stop_discord: bool = False
+    enable_stop_edge: bool = False
+
+    # Layer 6: Keep-Awake & Thermal Guard
+    enable_keep_awake: bool = True
+    thermal_alert_temp_c: int = 72
+
+    # Layer 7: Scheduled Auto-Restore, Macro Stop & Safe Shutdown
+    timer_mode: str = "countdown"       # "countdown" or "clock"
+    timer_hours: int = 6
+    timer_minutes: int = 0
+    timer_clock_hour: int = 6
+    timer_clock_minute: int = 30
+    timer_shutdown_after_restore: bool = True
+    timer_graceful_close_game: bool = True
+    timer_shutdown_delay_sec: int = 30
+    enable_stop_macro_on_restore: bool = True
+    macro_exe_path: str = ""            # Path or executable name, e.g. tinytask.exe
+
+    def save(self, path: Optional[Path] = None) -> None:
+        _atomic_write_json(path or CONFIG_FILE, asdict(self))
+
+    @classmethod
+    def load(cls, path: Optional[Path] = None) -> "OptimizerConfig":
+        target = path or CONFIG_FILE
+        if not target.exists():
+            cfg = cls()
+            cfg.save(target)
+            return cfg
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+            valid = {f.name for f in cls.__dataclass_fields__.values()}
+            filtered = {k: v for k, v in data.items() if k in valid}
+            return cls(**filtered)
+        except Exception:
+            return cls()
+
+
+# ---------------------------------------------------------------------------
+# Utility Helpers
+# ---------------------------------------------------------------------------
+
+def is_admin() -> bool:
+    try:
+        return bool(shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def relaunch_as_admin(
+    module_args: Optional[list[str]] = None,
+    script_path: Optional[str] = None,
+    extra_args: Optional[list[str]] = None,
+) -> bool:
+    """Request UAC elevation to relaunch this package or script as Administrator."""
+    if module_args:
+        # Ensure src/ is on sys.path even if PYTHONPATH is not preserved by UAC
+        mod_name = "afk_optimizer"
+        cli_argv = list(module_args)
+        if len(cli_argv) >= 2 and cli_argv[0] == "-m":
+            mod_name = cli_argv[1]
+            cli_argv = cli_argv[2:]
+        bootstrap = (
+            f"import runpy, sys; "
+            f"sys.path.insert(0, {str(SRC_DIR)!r}); "
+            f"sys.argv = [{mod_name!r}, *{cli_argv!r}]; "
+            f"runpy.run_module({mod_name!r}, run_name='__main__')"
+        )
+        param_str = f'-c "{bootstrap.replace(chr(34), chr(92) + chr(34))}"'
+        exe = sys.executable
+        if mod_name == "afk_optimizer":
+            pyw = Path(sys.executable).with_name("pythonw.exe")
+            if pyw.exists():
+                exe = str(pyw)
+        rc = shell32.ShellExecuteW(None, "runas", exe, param_str, str(PROJECT_ROOT), 1)
+        return rc > 32
+
+    target = script_path or os.path.abspath(sys.argv[0])
+    args = [f'"{target}"']
+    if extra_args:
+        args.extend(f'"{a}"' if " " in a else a for a in extra_args)
+    param_str = " ".join(args)
+    rc = shell32.ShellExecuteW(None, "runas", sys.executable, param_str, str(PROJECT_ROOT), 1)
+    return rc > 32
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _run_cmd(args: list[str], timeout: int = 15) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+            encoding="utf-8",
+            errors="replace",
+        )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except FileNotFoundError:
+        return -1, "", f"Không tìm thấy lệnh: {args[0]}"
+    except subprocess.TimeoutExpired:
+        return -2, "", f"Hết thời gian thực thi: {' '.join(args)}"
+    except Exception as exc:
+        return -3, "", str(exc)
+
+
+def _run_ps(script: str, timeout: int = 15) -> tuple[int, str, str]:
+    return _run_cmd(
+        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+        timeout=timeout,
+    )
+
+
+def append_log(message: str) -> str:
+    ts = datetime.now().strftime("%H:%M:%S")
+    line = f"[{ts}] {message}"
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {message}\n")
+    except Exception:
+        pass
+    return line
+
+
+# ---------------------------------------------------------------------------
+# Hardware & System Introspection
+# ---------------------------------------------------------------------------
+
+def get_cpu_topology() -> dict[str, list[int]]:
+    """
+    Query exact Intel Hybrid P-Core / E-Core logical processor indices via
+    Win32 GetSystemCpuSetInformation.
+    On Intel 12/13/14th gen Hybrid CPUs:
+      EfficiencyClass == 0 -> E-Cores (power-efficient)
+      EfficiencyClass > 0  -> P-Cores (performance)
+    """
+    needed = wintypes.ULONG(0)
+    kernel32.GetSystemCpuSetInformation(None, 0, ctypes.byref(needed), None, 0)
+    if needed.value == 0:
+        total = os.cpu_count() or 4
+        return {"e_cores": list(range(total)), "p_cores": [], "all": list(range(total))}
+
+    buf = (ctypes.c_byte * needed.value)()
+    ok = kernel32.GetSystemCpuSetInformation(buf, needed.value, ctypes.byref(needed), None, 0)
+    if not ok:
+        total = os.cpu_count() or 4
+        return {"e_cores": list(range(total)), "p_cores": [], "all": list(range(total))}
+
+    entries: list[tuple[int, int]] = []
+    offset = 0
+    while offset < needed.value:
+        info = SYSTEM_CPU_SET_INFORMATION.from_buffer(buf, offset)
+        if info.Size == 0:
+            break
+        if info.Type == 0:
+            entries.append((int(info.LogicalProcessorIndex), int(info.EfficiencyClass)))
+        offset += info.Size
+
+    classes = sorted({eff for _, eff in entries})
+    all_cpus = sorted(idx for idx, _ in entries)
+    if len(classes) <= 1:
+        return {"e_cores": all_cpus, "p_cores": [], "all": all_cpus}
+
+    min_class = classes[0]
+    e_cores = sorted(idx for idx, eff in entries if eff == min_class)
+    p_cores = sorted(idx for idx, eff in entries if eff > min_class)
+    return {"e_cores": e_cores, "p_cores": p_cores, "all": all_cpus}
+
+
+def get_active_power_scheme() -> tuple[Optional[str], str]:
+    rc, out, _ = _run_cmd(["powercfg", "/getactivescheme"])
+    if rc != 0:
+        return None, "Không rõ"
+    m = re.search(r"([0-9a-fA-F-]{36})\s*\((.+?)\)", out)
+    if m:
+        return m.group(1).lower(), m.group(2).strip()
+    m2 = re.search(r"([0-9a-fA-F-]{36})", out)
+    return (m2.group(1).lower(), "Không rõ") if m2 else (None, "Không rõ")
+
+
+def list_power_schemes() -> dict[str, str]:
+    """Return mapping {guid_lower: friendly_name}."""
+    rc, out, _ = _run_cmd(["powercfg", "/list"])
+    schemes: dict[str, str] = {}
+    if rc != 0:
+        return schemes
+    for line in out.splitlines():
+        m = re.search(r"([0-9a-fA-F-]{36})\s*\((.+?)\)", line)
+        if m:
+            schemes[m.group(1).lower()] = m.group(2).strip()
+    return schemes
+
+
+def get_current_display_mode() -> Optional[dict[str, int]]:
+    dm = DEVMODEW()
+    dm.dmSize = ctypes.sizeof(DEVMODEW)
+    if not user32.EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
+        return None
+    return {
+        "width": int(dm.dmPelsWidth),
+        "height": int(dm.dmPelsHeight),
+        "refresh_rate": int(dm.dmDisplayFrequency),
+        "bits_per_pel": int(dm.dmBitsPerPel),
+    }
+
+
+def get_supported_refresh_rates(width: int, height: int) -> list[int]:
+    dm = DEVMODEW()
+    dm.dmSize = ctypes.sizeof(DEVMODEW)
+    rates: set[int] = set()
+    idx = 0
+    while user32.EnumDisplaySettingsW(None, idx, ctypes.byref(dm)):
+        if int(dm.dmPelsWidth) == width and int(dm.dmPelsHeight) == height:
+            rates.add(int(dm.dmDisplayFrequency))
+        idx += 1
+    return sorted(rates)
+
+
+def set_display_refresh_rate(target_hz: int) -> tuple[bool, str]:
+    dm = DEVMODEW()
+    dm.dmSize = ctypes.sizeof(DEVMODEW)
+    if not user32.EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
+        return False, "Không đọc được chế độ màn hình hiện tại."
+
+    current_hz = int(dm.dmDisplayFrequency)
+    if current_hz == target_hz:
+        return True, f"Màn hình đang ở {target_hz} Hz."
+
+    supported = get_supported_refresh_rates(int(dm.dmPelsWidth), int(dm.dmPelsHeight))
+    if target_hz not in supported:
+        # Pick closest supported rate >= target_hz, else lowest supported
+        candidates = [r for r in supported if r >= target_hz]
+        if candidates:
+            target_hz = candidates[0]
+        elif supported:
+            target_hz = supported[0]
+        else:
+            return False, f"Không tìm thấy tần số quét hỗ trợ cho {dm.dmPelsWidth}x{dm.dmPelsHeight}."
+
+    dm.dmFields = DM_DISPLAYFREQUENCY
+    dm.dmDisplayFrequency = target_hz
+    # flags=0 => dynamic session change; auto-reverts to registry default on unexpected reboot!
+    res = user32.ChangeDisplaySettingsW(ctypes.byref(dm), 0)
+    if res in (DISP_CHANGE_SUCCESSFUL, DISP_CHANGE_RESTART):
+        return True, f"Đã đổi tần số quét: {current_hz} Hz → {target_hz} Hz."
+    return False, f"ChangeDisplaySettingsW thất bại (mã lỗi {res})."
+
+
+def get_brightness() -> Optional[int]:
+    rc, out, _ = _run_ps(
+        "(Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBrightness",
+        timeout=8,
+    )
+    if rc == 0 and out.strip().isdigit():
+        return int(out.strip())
+    return None
+
+
+def set_brightness(level: int) -> tuple[bool, str]:
+    level = max(0, min(100, int(level)))
+    rc, _, err = _run_ps(
+        f"$m = Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop | Select-Object -First 1; "
+        f"Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{ Timeout = [uint32]1; Brightness = [byte]{level} }} | Out-Null",
+        timeout=8,
+    )
+    if rc == 0:
+        return True, f"Đã đặt độ sáng màn hình về {level}%."
+    return False, f"Không đổi được độ sáng màn hình: {err}"
+
+
+def find_processes_by_name(exe_name: str) -> list[dict[str, Any]]:
+    """Return list of {'pid': int, 'name': str, 'path': str} matching exe_name (case-insensitive)."""
+    stem = exe_name.lower().removesuffix(".exe")
+    ps = (
+        f"Get-CimInstance Win32_Process -Filter \"Name='{stem}.exe'\" -ErrorAction SilentlyContinue | "
+        f"Select-Object ProcessId, Name, ExecutablePath | ConvertTo-Json -Compress"
+    )
+    rc, out, _ = _run_ps(ps, timeout=10)
+    if rc != 0 or not out:
+        return []
+    try:
+        parsed = json.loads(out)
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        return [
+            {
+                "pid": int(p["ProcessId"]),
+                "name": str(p.get("Name") or ""),
+                "path": str(p.get("ExecutablePath") or ""),
+            }
+            for p in parsed
+            if p.get("ProcessId") is not None
+        ]
+    except Exception:
+        return []
+
+
+def get_process_state(pid: int) -> Optional[dict[str, int]]:
+    handle = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        prio = int(kernel32.GetPriorityClass(handle))
+        proc_mask = ctypes.c_size_t(0)
+        sys_mask = ctypes.c_size_t(0)
+        ok = kernel32.GetProcessAffinityMask(handle, ctypes.byref(proc_mask), ctypes.byref(sys_mask))
+        if not ok:
+            return None
+        return {
+            "pid": pid,
+            "priority_class": prio or NORMAL_PRIORITY_CLASS,
+            "affinity_mask": int(proc_mask.value),
+            "system_mask": int(sys_mask.value),
+        }
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def apply_process_optimization(
+    pid: int,
+    affinity_mask: int,
+    priority_class: int,
+    enable_ecoqos: bool,
+) -> tuple[bool, str]:
+    handle = kernel32.OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION, False, pid)
+    if not handle:
+        err = ctypes.get_last_error()
+        return False, f"Không mở được tiến trình PID {pid} (Win32 error {err})."
+    try:
+        notes: list[str] = []
+        if affinity_mask > 0:
+            if kernel32.SetProcessAffinityMask(handle, ctypes.c_size_t(affinity_mask)):
+                notes.append(f"Affinity=0x{affinity_mask:X}")
+            else:
+                notes.append(f"Affinity thất bại (err {ctypes.get_last_error()})")
+
+        if priority_class:
+            if kernel32.SetPriorityClass(handle, priority_class):
+                notes.append(f"Priority=0x{priority_class:X}")
+            else:
+                notes.append(f"Priority thất bại (err {ctypes.get_last_error()})")
+
+        throttling = PROCESS_POWER_THROTTLING_STATE()
+        throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION
+        throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        throttling.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED if enable_ecoqos else 0
+        if kernel32.SetProcessInformation(
+            handle,
+            PROCESS_POWER_THROTTLING_INFO,
+            ctypes.byref(throttling),
+            ctypes.sizeof(throttling),
+        ):
+            notes.append("EcoQoS=ON" if enable_ecoqos else "EcoQoS=OFF")
+        else:
+            notes.append(f"EcoQoS lỗi ({ctypes.get_last_error()})")
+
+        return True, f"PID {pid}: " + ", ".join(notes)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def set_keep_awake(enable: bool) -> bool:
+    flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if enable else ES_CONTINUOUS
+    res = kernel32.SetThreadExecutionState(flags)
+    return res != 0
+
+
+# ---------------------------------------------------------------------------
+# Power Plan Layer (Preserves VIDEOIDLE & LIDACTION 100%)
+# ---------------------------------------------------------------------------
+
+def ensure_afk_power_plan(base_guid: str, max_cpu_percent: int) -> tuple[Optional[str], str]:
+    """
+    Create (or update) a dedicated 'TaskbarHero AFK' power scheme cloned from base_guid.
+    Strictly preserves Turn off display (AC) and Close lid action from the base scheme.
+    Modifies ONLY CPU processor power management parameters on the AFK plan.
+    """
+    max_cpu_percent = max(25, min(95, int(max_cpu_percent)))
+    schemes = list_power_schemes()
+    afk_guid: Optional[str] = None
+    for guid, name in schemes.items():
+        if name.strip().lower() == AFK_PLAN_NAME.lower():
+            afk_guid = guid
+            break
+
+    if not afk_guid:
+        rc, out, err = _run_cmd(["powercfg", "/duplicatescheme", base_guid])
+        if rc != 0:
+            return None, f"Không nhân bản được Power Plan: {err or out}"
+        m = re.search(r"([0-9a-fA-F-]{36})", out)
+        if not m:
+            return None, f"Không đọc được GUID của Power Plan mới: {out}"
+        afk_guid = m.group(1).lower()
+        _run_cmd(["powercfg", "/changename", afk_guid, AFK_PLAN_NAME, "Dedicated low-power AFK plan for Taskbar Hero"])
+
+    # Configure ONLY CPU settings (never touch SUB_VIDEO / VIDEOIDLE or SUB_BUTTONS / LIDACTION!)
+    commands = [
+        # Disable Turbo Boost (AC & DC)
+        ["powercfg", "/setacvalueindex", afk_guid, SUB_PROCESSOR, GUID_PERFBOOSTMODE, "0"],
+        ["powercfg", "/setdcvalueindex", afk_guid, SUB_PROCESSOR, GUID_PERFBOOSTMODE, "0"],
+        # Cap Maximum Processor State
+        ["powercfg", "/setacvalueindex", afk_guid, SUB_PROCESSOR, GUID_PROCTHROTTLEMAX, str(max_cpu_percent)],
+        ["powercfg", "/setdcvalueindex", afk_guid, SUB_PROCESSOR, GUID_PROCTHROTTLEMAX, str(max_cpu_percent)],
+        # Min Processor State = 5%
+        ["powercfg", "/setacvalueindex", afk_guid, SUB_PROCESSOR, GUID_PROCTHROTTLEMIN, "5"],
+        ["powercfg", "/setdcvalueindex", afk_guid, SUB_PROCESSOR, GUID_PROCTHROTTLEMIN, "5"],
+        # Max Energy Performance Preference = 100 (most power-saving)
+        ["powercfg", "/setacvalueindex", afk_guid, SUB_PROCESSOR, GUID_PERFEPP, "100"],
+        ["powercfg", "/setdcvalueindex", afk_guid, SUB_PROCESSOR, GUID_PERFEPP, "100"],
+        ["powercfg", "/setacvalueindex", afk_guid, SUB_PROCESSOR, GUID_PERFEPP1, "100"],
+        ["powercfg", "/setdcvalueindex", afk_guid, SUB_PROCESSOR, GUID_PERFEPP1, "100"],
+    ]
+    for cmd in commands:
+        _run_cmd(cmd)
+
+    rc, out, err = _run_cmd(["powercfg", "/setactive", afk_guid])
+    if rc != 0:
+        return afk_guid, f"Không chuyển sang Power Plan AFK được: {err or out}"
+    return afk_guid, f"Đã kích hoạt Power Plan '{AFK_PLAN_NAME}' (Tắt Turbo Boost, Max CPU={max_cpu_percent}%, giữ nguyên thời gian chờ màn hình & đóng nắp)."
+
+
+def restore_power_plan(original_guid: str) -> tuple[bool, str]:
+    rc, out, err = _run_cmd(["powercfg", "/setactive", original_guid])
+    if rc == 0:
+        _, name = get_active_power_scheme()
+        return True, f"Đã khôi phục Power Plan gốc: {name} ({original_guid})."
+    return False, f"Không khôi phục được Power Plan {original_guid}: {err or out}"
+
+
+# ---------------------------------------------------------------------------
+# GPU Layer (NVIDIA GPU)
+# ---------------------------------------------------------------------------
+
+def lock_gpu_clocks(min_mhz: int, max_mhz: int) -> tuple[bool, str]:
+    min_mhz = max(180, int(min_mhz))
+    max_mhz = max(min_mhz + 60, min(1500, int(max_mhz)))
+    rc, out, err = _run_cmd(["nvidia-smi", "-lgc", f"{min_mhz},{max_mhz}"])
+    if rc == 0:
+        return True, f"Đã khóa xung GPU NVIDIA trong khoảng {min_mhz}–{max_mhz} MHz."
+    return False, f"Không khóa được xung GPU (cần quyền Admin): {err or out}"
+
+
+def reset_gpu_clocks() -> tuple[bool, str]:
+    rc, out, err = _run_cmd(["nvidia-smi", "-rgc"])
+    _run_cmd(["nvidia-smi", "-rmc"])  # Safety reset in case memory clocks were ever locked
+    if rc == 0:
+        return True, "Đã mở khóa xung GPU NVIDIA về mặc định hãng."
+    return False, f"Không mở khóa được xung GPU: {err or out}"
+
+
+# ---------------------------------------------------------------------------
+# Background GPU Apps Layer
+# ---------------------------------------------------------------------------
+
+def stop_background_app(app_key: str) -> Optional[dict[str, Any]]:
+    """
+    If the specified background app is currently running, cleanly stop it
+    and return restore metadata. Returns None if not running.
+    """
+    if app_key == "lively":
+        lively_procs = find_processes_by_name("Lively.exe")
+        mpv_procs = find_processes_by_name("mpv.exe")
+        if not lively_procs and not mpv_procs:
+            return None
+        _run_cmd(["taskkill", "/IM", "Lively.exe", "/T", "/F"])
+        _run_cmd(["taskkill", "/IM", "mpv.exe", "/F"])
+        return {
+            "key": "lively",
+            "label": "Lively Wallpaper",
+            "launch_type": "store_aumid",
+            "target": LIVELY_STORE_AUMID,
+        }
+
+    if app_key == "discord":
+        procs = find_processes_by_name("Discord.exe")
+        if not procs:
+            return None
+        exe_path = next((p["path"] for p in procs if p["path"]), "")
+        _run_cmd(["taskkill", "/IM", "Discord.exe", "/F"])
+        return {
+            "key": "discord",
+            "label": "Discord",
+            "launch_type": "exe",
+            "target": exe_path,
+        }
+
+    if app_key == "edge":
+        procs = find_processes_by_name("msedge.exe")
+        if not procs:
+            return None
+        exe_path = next((p["path"] for p in procs if p["path"]), "")
+        _run_cmd(["taskkill", "/IM", "msedge.exe", "/F"])
+        return {
+            "key": "edge",
+            "label": "Microsoft Edge",
+            "launch_type": "exe",
+            "target": exe_path,
+        }
+
+    return None
+
+
+def restart_background_app(entry: dict[str, Any]) -> tuple[bool, str]:
+    label = entry.get("label", entry.get("key", "App"))
+    launch_type = entry.get("launch_type")
+    target = entry.get("target", "")
+    try:
+        if launch_type == "store_aumid" and target:
+            subprocess.Popen(
+                ["explorer.exe", f"shell:AppsFolder\\{target}"],
+                creationflags=CREATE_NO_WINDOW,
+            )
+            return True, f"Đã mở lại {label}."
+        if launch_type == "exe" and target and os.path.exists(target):
+            subprocess.Popen([target], creationflags=CREATE_NO_WINDOW)
+            return True, f"Đã mở lại {label}."
+        return False, f"Không tìm thấy đường dẫn để mở lại {label}."
+    except Exception as exc:
+        return False, f"Lỗi khi mở lại {label}: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# Macro Stop, Graceful Game Close & Safe Windows Shutdown
+# ---------------------------------------------------------------------------
+
+def stop_macro_process(macro_path_or_name: str, wait_seconds: int = 3) -> tuple[bool, str]:
+    """
+    Stop a running macro tool (e.g., tinytask.exe or full path to executable).
+    Tries gentle close first; if still running (common during active playback loops),
+    terminates it so it cannot interfere with restore or shutdown.
+    """
+    raw = (macro_path_or_name or "").strip().strip('"')
+    if not raw:
+        return False, "Chưa cấu hình đường dẫn/tên file app Macro."
+
+    exe_name = Path(raw).name
+    if not exe_name.lower().endswith(".exe"):
+        exe_name += ".exe"
+
+    procs = find_processes_by_name(exe_name)
+    if not procs:
+        return True, f"App Macro ({exe_name}) hiện không chạy."
+
+    # Match exact executable path if a full path was provided and readable, else stop by name
+    target_path_norm = os.path.normcase(os.path.normpath(raw)) if ("\\" in raw or "/" in raw) else ""
+    matched_pids = [
+        p["pid"]
+        for p in procs
+        if not target_path_norm
+        or not p.get("path")
+        or os.path.normcase(os.path.normpath(p["path"])) == target_path_norm
+    ]
+    if not matched_pids:
+        return True, f"Không tìm thấy tiến trình Macro khớp đường dẫn ({exe_name})."
+
+    # Attempt gentle close first
+    for pid in matched_pids:
+        _run_cmd(["taskkill", "/PID", str(pid)])
+
+    deadline = time.monotonic() + max(1, int(wait_seconds))
+    while time.monotonic() < deadline:
+        remaining = {p["pid"] for p in find_processes_by_name(exe_name)}
+        if not (remaining & set(matched_pids)):
+            return True, f"Đã tắt app Macro ({exe_name}) thành công."
+        time.sleep(0.3)
+
+    # Force stop if still looping playback
+    for pid in matched_pids:
+        _run_cmd(["taskkill", "/PID", str(pid), "/T", "/F"])
+    return True, f"Đã dừng hẳn app Macro ({exe_name}) để tránh thao tác nhầm."
+
+
+def graceful_close_process(exe_name: str, wait_seconds: int = 10) -> tuple[bool, str]:
+    """
+    Send a gentle WM_CLOSE signal (taskkill WITHOUT /F) so the game can save
+    progress cleanly and Steam can sync before Windows shuts down.
+    """
+    procs = find_processes_by_name(exe_name)
+    if not procs:
+        return True, f"{exe_name} không đang chạy."
+
+    _run_cmd(["taskkill", "/IM", exe_name])
+    deadline = time.monotonic() + max(2, int(wait_seconds))
+    while time.monotonic() < deadline:
+        if not find_processes_by_name(exe_name):
+            return True, f"Đã đóng {exe_name} nhẹ nhàng để game lưu dữ liệu an toàn."
+        time.sleep(0.5)
+
+    return False, f"{exe_name} chưa tự thoát sau {wait_seconds}s (Windows sẽ gửi yêu cầu đóng an toàn khi tắt máy)."
+
+
+def initiate_safe_shutdown(delay_seconds: int = 30) -> tuple[bool, str]:
+    """
+    Trigger a standard clean Windows shutdown (NO /f force flag) with a grace period
+    so all apps and Steam Cloud can flush safely and the user can still cancel via shutdown /a.
+    """
+    delay = max(10, min(300, int(delay_seconds)))
+    comment = f"Taskbar Hero AFK Optimizer: Da khoi phuc trang thai goc. May se tat an toan sau {delay} giay."
+    rc, out, err = _run_cmd(["shutdown", "/s", "/t", str(delay), "/c", comment])
+    if rc == 0:
+        return True, f"Đã lên lịch tắt máy an toàn sau {delay} giây (có thể bấm 'Hủy tắt máy' để dừng)."
+    return False, f"Không thể gửi lệnh tắt máy: {err or out}"
+
+
+def abort_shutdown() -> tuple[bool, str]:
+    """Cancel a pending Windows shutdown (shutdown /a)."""
+    rc, out, err = _run_cmd(["shutdown", "/a"])
+    if rc == 0:
+        return True, "Đã hủy lệnh tắt máy thành công (shutdown /a)."
+    return False, f"Không có lệnh tắt máy đang chờ hoặc không thể hủy: {err or out}"
+
+
+# ---------------------------------------------------------------------------
+# Live Telemetry Reader
+# ---------------------------------------------------------------------------
+
+def read_telemetry(target_process_name: str = "TaskBarHero.exe") -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "timestamp": datetime.now().strftime("%H:%M:%S"),
+        "gpu_temp_c": None,
+        "gpu_power_w": None,
+        "gpu_pstate": "N/A",
+        "gpu_clock_mhz": None,
+        "gpu_mem_clock_mhz": None,
+        "gpu_util_pct": None,
+        "gpu_vram_used_mb": None,
+        "gpu_vram_total_mb": None,
+        "cpu_total_pct": None,
+        "cpu_perf_pct": None,
+        "tbh_running": False,
+        "tbh_pid": None,
+        "tbh_ram_mb": None,
+        "tbh_cpu_thread_pct": None,
+        "display_hz": None,
+        "display_res": "N/A",
+        "brightness_pct": None,
+        "power_plan_name": "N/A",
+        "battery_pct": None,
+        "battery_full_mwh": None,
+        "battery_online": None,
+    }
+
+    # 1. GPU telemetry (fast single nvidia-smi call)
+    rc, out, _ = _run_cmd(
+        [
+            "nvidia-smi",
+            "--query-gpu=temperature.gpu,power.draw,pstate,clocks.current.graphics,clocks.current.memory,utilization.gpu,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ],
+        timeout=6,
+    )
+    if rc == 0 and out:
+        parts = [p.strip() for p in out.splitlines()[0].split(",")]
+        if len(parts) >= 8:
+            try:
+                data["gpu_temp_c"] = int(float(parts[0]))
+            except ValueError:
+                pass
+            try:
+                data["gpu_power_w"] = round(float(parts[1]), 1)
+            except ValueError:
+                pass
+            data["gpu_pstate"] = parts[2]
+            try:
+                data["gpu_clock_mhz"] = int(float(parts[3]))
+            except ValueError:
+                pass
+            try:
+                data["gpu_mem_clock_mhz"] = int(float(parts[4]))
+            except ValueError:
+                pass
+            try:
+                data["gpu_util_pct"] = int(float(parts[5]))
+            except ValueError:
+                pass
+            try:
+                data["gpu_vram_used_mb"] = int(float(parts[6]))
+                data["gpu_vram_total_mb"] = int(float(parts[7]))
+            except ValueError:
+                pass
+
+    # 2. Display mode & Power plan (pure Win32 + fast powercfg)
+    dm = get_current_display_mode()
+    if dm:
+        data["display_hz"] = dm["refresh_rate"]
+        data["display_res"] = f"{dm['width']}x{dm['height']}"
+    _, plan_name = get_active_power_scheme()
+    data["power_plan_name"] = plan_name
+
+    # 3. Single batched PowerShell query for CPU%, TaskBarHero, Brightness & Battery
+    stem = target_process_name.removesuffix(".exe")
+    ps = f"""
+$res = @{{}}
+$cpu = Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Filter "Name='_Total'" -ErrorAction SilentlyContinue
+if ($cpu) {{
+  $res.cpu_total_pct = [math]::Round([double]$cpu.PercentProcessorUtility, 1)
+  $res.cpu_perf_pct = [math]::Round([double]$cpu.PercentProcessorPerformance, 1)
+}}
+$p = Get-Process -Name '{stem}' -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($p) {{
+  $res.tbh_running = $true
+  $res.tbh_pid = $p.Id
+  $res.tbh_ram_mb = [math]::Round($p.WorkingSet64 / 1MB, 0)
+}} else {{
+  $res.tbh_running = $false
+}}
+$pp = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "Name='{stem}'" -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($pp) {{
+  $res.tbh_cpu_thread_pct = [math]::Round([double]$pp.PercentProcessorTime, 1)
+}}
+$br = Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($br) {{ $res.brightness_pct = [int]$br.CurrentBrightness }}
+$bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($bat) {{ $res.battery_pct = [int]$bat.EstimatedChargeRemaining }}
+$bf = Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($bf) {{ $res.battery_full_mwh = [int]$bf.FullChargedCapacity }}
+$bs = Get-CimInstance -Namespace root/wmi -ClassName BatteryStatus -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($bs) {{ $res.battery_online = [bool]$bs.PowerOnline }}
+$res | ConvertTo-Json -Compress
+"""
+    rc, out, _ = _run_ps(ps, timeout=10)
+    if rc == 0 and out:
+        try:
+            parsed = json.loads(out)
+            for k, v in parsed.items():
+                if k in data:
+                    data[k] = v
+        except Exception:
+            pass
+
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Master Optimizer Controller (Atomic Backup -> Enable AFK -> Exact Restore)
+# ---------------------------------------------------------------------------
+
+class AFKOptimizerEngine:
+    def __init__(self, config: Optional[OptimizerConfig] = None) -> None:
+        self.config = config or OptimizerConfig.load()
+
+    def load_backup(self) -> Optional[dict[str, Any]]:
+        if not BACKUP_FILE.exists():
+            return None
+        try:
+            return json.loads(BACKUP_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    def is_afk_active(self) -> bool:
+        b = self.load_backup()
+        return bool(b and b.get("active") is True)
+
+    def enable_afk(self, log_cb: Optional[Callable[[str], None]] = None) -> tuple[bool, list[str]]:
+        logs: list[str] = []
+
+        def emit(msg: str) -> None:
+            formatted = append_log(msg)
+            logs.append(formatted)
+            if log_cb:
+                log_cb(formatted)
+
+        if self.is_afk_active():
+            emit("Chế độ AFK đang bật sẵn (không ghi đè bản sao lưu trạng thái gốc).")
+            return True, logs
+
+        emit("=== BẮT ĐẦU BẬT CHẾ ĐỘ TỐI ƯU TREO MÁY (AFK MODE) ===")
+        cfg = self.config
+
+        # 1. Capture exact pre-AFK system snapshot BEFORE changing anything
+        orig_guid, orig_plan_name = get_active_power_scheme()
+        orig_display = get_current_display_mode()
+        orig_brightness = get_brightness()
+        tbh_procs = find_processes_by_name(cfg.target_process_name)
+        tbh_snapshots: list[dict[str, int]] = []
+        for p in tbh_procs:
+            st = get_process_state(p["pid"])
+            if st:
+                tbh_snapshots.append(st)
+
+        backup: dict[str, Any] = {
+            "active": True,
+            "activated_at": datetime.now().isoformat(timespec="seconds"),
+            "original_power_scheme_guid": orig_guid,
+            "original_power_scheme_name": orig_plan_name,
+            "afk_power_scheme_guid": None,
+            "original_display": orig_display,
+            "original_brightness": orig_brightness,
+            "taskbarhero_original": tbh_snapshots,
+            "gpu_clocks_locked": False,
+            "stopped_apps": [],
+            "keep_awake_set": False,
+            "applied": {
+                "power_plan": False,
+                "process": False,
+                "gpu_clocks": False,
+                "refresh_rate": False,
+                "brightness": False,
+            },
+        }
+        # Persist snapshot immediately so even an interruption can restore cleanly
+        _atomic_write_json(BACKUP_FILE, backup)
+        emit(
+            f"Đã lưu trạng thái gốc: Plan='{orig_plan_name}', "
+            f"Màn hình={orig_display['refresh_rate'] if orig_display else '?'}Hz, "
+            f"Độ sáng={orig_brightness if orig_brightness is not None else '?'}%."
+        )
+
+        # Layer 1: Dedicated AFK CPU Power Plan (VIDEOIDLE & LIDACTION untouched!)
+        if cfg.enable_cpu_power_plan and orig_guid:
+            afk_guid, msg = ensure_afk_power_plan(orig_guid, cfg.cpu_max_state_percent)
+            backup["afk_power_scheme_guid"] = afk_guid
+            backup["applied"]["power_plan"] = bool(afk_guid)
+            emit(msg)
+        else:
+            emit("Bỏ qua Power Plan CPU (đang tắt trong cấu hình).")
+
+        # Layer 2: Optimize TaskBarHero process (E-Cores + Below Normal + EcoQoS)
+        if cfg.enable_process_optimize:
+            if tbh_procs:
+                topo = get_cpu_topology()
+                e_cores = topo["e_cores"]
+                count = max(1, min(len(e_cores), int(cfg.ecore_count)))
+                chosen_cores = e_cores[:count]
+                mask = 0
+                for c in chosen_cores:
+                    mask |= (1 << c)
+                any_ok = False
+                for p in tbh_procs:
+                    ok, msg = apply_process_optimization(
+                        pid=p["pid"],
+                        affinity_mask=mask,
+                        priority_class=BELOW_NORMAL_PRIORITY_CLASS,
+                        enable_ecoqos=cfg.enable_ecoqos,
+                    )
+                    any_ok = any_ok or ok
+                    emit(f"Tối ưu {cfg.target_process_name} (E-Cores {chosen_cores}): {msg}")
+                backup["applied"]["process"] = any_ok
+            else:
+                emit(f"Chưa thấy {cfg.target_process_name} đang chạy (sẽ áp dụng khi game mở).")
+        else:
+            emit("Bỏ qua tối ưu tiến trình TaskBarHero.")
+
+        # Layer 3: Lock NVIDIA GPU Clocks
+        if cfg.enable_gpu_clock_lock:
+            ok, msg = lock_gpu_clocks(cfg.gpu_min_clock_mhz, cfg.gpu_max_clock_mhz)
+            backup["gpu_clocks_locked"] = ok
+            backup["applied"]["gpu_clocks"] = ok
+            emit(msg)
+        else:
+            emit("Bỏ qua khóa xung GPU.")
+
+        # Layer 4: Refresh Rate & Brightness (NEVER touches AC Display Timeout!)
+        if cfg.enable_refresh_rate_drop and orig_display:
+            ok, msg = set_display_refresh_rate(cfg.target_refresh_rate_hz)
+            backup["applied"]["refresh_rate"] = ok
+            emit(msg)
+
+        if cfg.enable_brightness_drop and orig_brightness is not None:
+            ok, msg = set_brightness(cfg.target_brightness_percent)
+            backup["applied"]["brightness"] = ok
+            emit(msg)
+
+        emit("Giữ nguyên 100% thời gian chờ màn hình khi sạc (AC) và hành động đóng nắp (Close Lid).")
+
+        # Layer 5: Stop selected background GPU apps
+        apps_to_stop: list[str] = []
+        if cfg.enable_stop_lively:
+            apps_to_stop.append("lively")
+        if cfg.enable_stop_discord:
+            apps_to_stop.append("discord")
+        if cfg.enable_stop_edge:
+            apps_to_stop.append("edge")
+
+        for key in apps_to_stop:
+            stopped = stop_background_app(key)
+            if stopped:
+                backup["stopped_apps"].append(stopped)
+                emit(f"Đã tạm tắt app nền ngốn GPU: {stopped['label']}.")
+
+        # Layer 6: Keep system awake (prevents accidental Modern Standby S0 sleep)
+        if cfg.enable_keep_awake:
+            if set_keep_awake(True):
+                backup["keep_awake_set"] = True
+                emit("Đã bật chống Sleep hệ thống (ES_SYSTEM_REQUIRED).")
+
+        _atomic_write_json(BACKUP_FILE, backup)
+        emit("=== HOÀN TẤT BẬT AFK MODE — BẠN CÓ THỂ ĐÓNG NẮP MÁY AN TOÀN ===")
+        return True, logs
+
+    def disable_afk(
+        self,
+        log_cb: Optional[Callable[[str], None]] = None,
+        restart_stopped_apps: bool = True,
+    ) -> tuple[bool, list[str]]:
+        logs: list[str] = []
+
+        def emit(msg: str) -> None:
+            formatted = append_log(msg)
+            logs.append(formatted)
+            if log_cb:
+                log_cb(formatted)
+
+        backup = self.load_backup()
+        if not backup or not backup.get("active"):
+            # Still perform safe baseline resets if requested manually
+            emit("Không thấy trạng thái AFK đang bật trong state_backup.json.")
+            return False, logs
+
+        emit("=== BẮT ĐẦU KHÔI PHỤC TRẠNG THÁI BAN ĐẦU (NORMAL MODE) ===")
+        applied = backup.get("applied", {})
+
+        # 0. Stop configured Macro app first so it cannot click during restore
+        if self.config.enable_stop_macro_on_restore and self.config.macro_exe_path.strip():
+            _, m_msg = stop_macro_process(self.config.macro_exe_path)
+            emit(m_msg)
+
+        # 1. Release keep-awake flag
+        if backup.get("keep_awake_set"):
+            set_keep_awake(False)
+            emit("Đã tắt cờ chống Sleep (ES_CONTINUOUS).")
+
+        # 2. Unlock GPU clocks first
+        if backup.get("gpu_clocks_locked") or applied.get("gpu_clocks"):
+            _, msg = reset_gpu_clocks()
+            emit(msg)
+
+        # 3. Restore original Power Plan
+        orig_guid = backup.get("original_power_scheme_guid")
+        if orig_guid:
+            _, msg = restore_power_plan(orig_guid)
+            emit(msg)
+
+        # 4. Restore TaskBarHero process Priority, Affinity & disable EcoQoS
+        topo = get_cpu_topology()
+        full_mask = 0
+        for c in topo["all"]:
+            full_mask |= (1 << c)
+
+        restored_pids: set[int] = set()
+        for snap in backup.get("taskbarhero_original", []):
+            pid = int(snap["pid"])
+            ok, msg = apply_process_optimization(
+                pid=pid,
+                affinity_mask=int(snap.get("affinity_mask") or full_mask),
+                priority_class=int(snap.get("priority_class") or NORMAL_PRIORITY_CLASS),
+                enable_ecoqos=False,
+            )
+            if ok:
+                restored_pids.add(pid)
+                emit(f"Khôi phục tiến trình gốc: {msg}")
+
+        # Also catch any newly-restarted TaskBarHero PID if it restarted during AFK
+        for p in find_processes_by_name(self.config.target_process_name):
+            if p["pid"] not in restored_pids:
+                ok, msg = apply_process_optimization(
+                    pid=p["pid"],
+                    affinity_mask=full_mask,
+                    priority_class=NORMAL_PRIORITY_CLASS,
+                    enable_ecoqos=False,
+                )
+                if ok:
+                    emit(f"Khôi phục tiến trình hiện tại: {msg}")
+
+        # 5. Restore Display Refresh Rate
+        orig_display = backup.get("original_display")
+        if applied.get("refresh_rate") and orig_display and orig_display.get("refresh_rate"):
+            _, msg = set_display_refresh_rate(int(orig_display["refresh_rate"]))
+            emit(msg)
+
+        # 6. Restore Brightness
+        orig_brightness = backup.get("original_brightness")
+        if applied.get("brightness") and orig_brightness is not None:
+            _, msg = set_brightness(int(orig_brightness))
+            emit(msg)
+
+        # 7. Restart stopped background apps (skip if shutting down immediately)
+        if restart_stopped_apps:
+            for entry in backup.get("stopped_apps", []):
+                _, msg = restart_background_app(entry)
+                emit(msg)
+        elif backup.get("stopped_apps"):
+            emit("Bỏ qua mở lại app nền vì máy sắp tắt ngay sau đây.")
+
+        # Mark backup inactive (preserve history for auditability)
+        backup["active"] = False
+        backup["restored_at"] = datetime.now().isoformat(timespec="seconds")
+        _atomic_write_json(BACKUP_FILE, backup)
+
+        emit("=== ĐÃ KHÔI PHỤC 100% TRẠNG THÁI BAN ĐẦU ===")
+        return True, logs
+
+    def restore_and_safe_shutdown(
+        self,
+        log_cb: Optional[Callable[[str], None]] = None,
+        delay_seconds: Optional[int] = None,
+        close_game_gracefully: Optional[bool] = None,
+    ) -> tuple[bool, list[str]]:
+        """
+        Safe scheduled shutdown sequence:
+        1. Restore full pre-AFK system state (Power Plan, GPU clocks, Display, Process).
+        2. Gently close TaskBarHero.exe (WM_CLOSE, no force-kill) so save data flushes.
+        3. Wait briefly for Steam Cloud/disk flush, then invoke clean Windows shutdown.
+        """
+        logs: list[str] = []
+
+        def emit(msg: str) -> None:
+            formatted = append_log(msg)
+            logs.append(formatted)
+            if log_cb:
+                log_cb(formatted)
+
+        emit("=== ĐẾN GIỜ HẸN: KHÔI PHỤC TỐI ƯU & TẮT MÁY AN TOÀN ===")
+
+        # Step 0: Always stop configured Macro first before touching windows/game
+        if self.config.enable_stop_macro_on_restore and self.config.macro_exe_path.strip():
+            _, m_msg = stop_macro_process(self.config.macro_exe_path)
+            emit(m_msg)
+
+        # Step 1: Restore system state if AFK Mode is active
+        if self.is_afk_active():
+            # Macro was already stopped in Step 0; disable_afk will see it's no longer running
+            _, rlogs = self.disable_afk(log_cb=log_cb, restart_stopped_apps=False)
+            logs.extend(rlogs)
+        else:
+            set_keep_awake(False)
+            emit("AFK Mode đã tắt sẵn — tiếp tục quy trình tắt máy an toàn.")
+
+        # Step 2: Gracefully close TaskBarHero so game saves progress cleanly
+        should_close_game = (
+            self.config.timer_graceful_close_game
+            if close_game_gracefully is None
+            else close_game_gracefully
+        )
+        if should_close_game:
+            _, msg = graceful_close_process(self.config.target_process_name, wait_seconds=10)
+            emit(msg)
+            # Short pause so Steam Cloud can upload save file cleanly
+            time.sleep(2)
+
+        # Step 3: Clean Windows shutdown with grace period
+        delay = self.config.timer_shutdown_delay_sec if delay_seconds is None else delay_seconds
+        ok, msg = initiate_safe_shutdown(delay_seconds=delay)
+        emit(msg)
+        return ok, logs
+
+    def reapply_process_if_active(self, log_cb: Optional[Callable[[str], None]] = None) -> None:
+        """If TaskBarHero.exe is launched or restarted while AFK Mode is active, optimize it too."""
+        if not self.is_afk_active() or not self.config.enable_process_optimize:
+            return
+        backup = self.load_backup() or {}
+        known_pids = {int(s["pid"]) for s in backup.get("taskbarhero_original", [])}
+        procs = find_processes_by_name(self.config.target_process_name)
+        if not procs:
+            return
+        new_procs = [p for p in procs if p["pid"] not in known_pids]
+        if not new_procs:
+            return
+
+        topo = get_cpu_topology()
+        e_cores = topo["e_cores"]
+        count = max(1, min(len(e_cores), int(self.config.ecore_count)))
+        chosen = e_cores[:count]
+        mask = 0
+        for c in chosen:
+            mask |= (1 << c)
+
+        for p in new_procs:
+            st = get_process_state(p["pid"])
+            if st:
+                backup.setdefault("taskbarhero_original", []).append(st)
+            ok, msg = apply_process_optimization(
+                pid=p["pid"],
+                affinity_mask=mask,
+                priority_class=BELOW_NORMAL_PRIORITY_CLASS,
+                enable_ecoqos=self.config.enable_ecoqos,
+            )
+            if ok:
+                line = append_log(f"Phát hiện {self.config.target_process_name} mới chạy -> đã tối ưu (E-Cores {chosen}): {msg}")
+                if log_cb:
+                    log_cb(line)
+        _atomic_write_json(BACKUP_FILE, backup)
+
