@@ -1,143 +1,152 @@
 # Taskbar Hero AFK Optimizer
 
-> Công cụ tối ưu phần cứng thông minh cho Windows 10/11 khi treo game **TBH: Task Bar Hero** dài giờ (đi học, đi ngủ), giúp giảm tối đa nhiệt độ CPU/GPU, tiết kiệm điện năng, hạn chế hao mòn quạt & pin — và **khôi phục 100% trạng thái ban đầu** chỉ với một nút bấm.
+> A lightweight, zero-dependency Windows 10/11 hardware-protection tool designed for long **TBH: Task Bar Hero** AFK sessions (overnight or away from desk). Cuts CPU/GPU temperatures, fan wear, and power draw while guaranteeing **100% atomic restoration** back to your original system state with a single click.
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows)
 ![Python](https://img.shields.io/badge/Python-3.10%2B%20(Zero%20Dependencies)-3776AB?style=flat-square&logo=python)
+![Version](https://img.shields.io/badge/Version-1.1.0-63B587?style=flat-square)
 ![Architecture](https://img.shields.io/badge/Layout-src%2F%20Package-5B9BD5?style=flat-square)
 
 ---
 
-## Tại sao cần công cụ này?
+## Why This Tool?
 
-Dù **Taskbar Hero** là game pixel treo trên thanh Taskbar, game chạy trên **Unity Engine** và vẽ overlay liên tục qua Windows DWM. Trên laptop gaming (đặc biệt ở chế độ **dGPU-Only** với màn hình tần số quét cao), việc để mặc định khi treo máy 8–12 tiếng/ngày thường khiến:
+Although **TBH: Task Bar Hero** is a compact pixel idle RPG sitting on your Windows taskbar, it runs on the **Unity Engine** and continuously composites overlays through the Windows Desktop Window Manager (DWM). On modern laptops — especially gaming laptops running in **dGPU-Only** mode with high-refresh-rate displays — leaving the game running for 8–12 hours a day often causes:
 
-* CPU liên tục **Turbo Boost** ở xung nhịp cao dù chỉ chạy 1 tiến trình nhẹ.
-* Card rời NVIDIA bị giữ ở mức xung trung bình (**P4**) và tiêu thụ 15–25 W không cần thiết.
-* Các ứng dụng nền như hình nền động (**Lively Wallpaper**) vẫn render video trên GPU dù bạn đã gập nắp máy.
+* The CPU to stay in **Turbo Boost** continuously for a single background thread.
+* The discrete NVIDIA GPU to remain stuck in mid-level performance states (**P4**), drawing 15–25 W unnecessarily.
+* Background GPU apps such as live wallpapers (**Lively Wallpaper**) to keep rendering video frames even with the laptop lid closed.
 
-**Taskbar Hero AFK Optimizer** giải quyết toàn bộ các điểm nghẽn này bằng giao diện Windows 11 nền ghi tối giản, thao tác 1 nút bấm và cơ chế **sao lưu – khôi phục nguyên bản 100%**.
+**Taskbar Hero AFK Optimizer** automates every hardware-saving layer inside a calm, two-pane WinUI-inspired neutral-gray desktop interface, with full snapshot backup and exact one-click restoration.
 
 ---
 
-## Tính năng chính
+## Key Features
 
-| Thành phần tối ưu | Khi bật chế độ treo máy | Khi quay về trạng thái ban đầu |
+| Optimization Layer | When AFK Mode Is Enabled | When Restored to Normal |
 | :--- | :--- | :--- |
-| **Giới hạn hiệu năng CPU** | Tạo Power Plan riêng (`TaskbarHero AFK`) nhân bản từ plan gốc, tắt Turbo Boost (`PERFBOOSTMODE = 0`), giới hạn Max CPU (`35%–75%`, mặc định `50%`). **Giữ nguyên thời gian chờ màn hình khi sạc (AC) và hành động đóng nắp.** | Trả về đúng Power Plan gốc (ví dụ `Balanced`). |
-| **Chạy game trên nhân tiết kiệm** | Tự đọc cấu trúc nhân tiết kiệm (**E-Core**) qua Win32 API `GetSystemCpuSetInformation`, ghim `TaskBarHero.exe` sang E-Core, hạ Priority `Below Normal` và bật **EcoQoS** (Windows 11). | Trả về Affinity Mask đầy đủ, Priority gốc và tắt EcoQoS. |
-| **Giới hạn xung nhịp GPU NVIDIA** | Khóa trần xung GPU qua `nvidia-smi -lgc 180,<max>` (mặc định `480 MHz`, yêu cầu quyền quản trị) để hạ mạnh nhiệt độ và công suất. | Mở khóa hoàn toàn (`nvidia-smi -rgc`) về xung boost mặc định hãng. |
-| **Tần số quét và độ sáng màn hình** | **Tự động nhận diện** màn laptop hay chỉ màn hình rời (`HDMI` / `DisplayPort`). Hạ tần số quét xuống **`60 Hz`** (không đổi độ phân giải/DPI nên không lệch tọa độ Macro); tự giảm độ sáng trên màn laptop hoặc hỗ trợ tùy chọn **Standby mềm** trên màn rời mà **không thay đổi timeout màn hình AC**. | Khôi phục chính xác tần số quét gốc (vd `180 Hz` / `240 Hz`, tự chọn mức cao nhất nếu bạn đã cắm/rút màn rời giữa chừng) và độ sáng gốc. |
-| **Tạm đóng ứng dụng chạy nền** | Tự tạm tắt **Lively Wallpaper** (mặc định bật) và tùy chọn `Discord` / `Microsoft Edge`. Không tác động tới các phần mềm điều khiển từ xa. | Tự mở lại đúng những ứng dụng đang chạy trước đó. |
-| **Giữ máy tỉnh và cảnh báo nhiệt** | Bật cờ `ES_SYSTEM_REQUIRED` chống Windows Modern Standby S0 tự ngủ khi gập nắp. Hiển thị thanh nhiệt độ GPU trực tiếp kèm ngưỡng cảnh báo tùy chỉnh. | Nhả cờ `ES_SYSTEM_REQUIRED` (`ES_CONTINUOUS`). |
-| **Hẹn giờ, tự tắt Macro & tắt máy an toàn** | Hỗ trợ **Đếm ngược** (`2 / 4 / 6 / 8 / 12 giờ` hoặc tùy chỉnh) và **Đúng giờ** (`HH:MM`). Đến giờ sẽ thực hiện tuần tự: **Dừng Macro → Khôi phục hệ thống → Đóng nhẹ `TaskBarHero.exe` để lưu game → Tắt máy Windows an toàn sau 30 giây** (có nút **Hủy tắt máy**). | Tự động hủy hẹn giờ nếu bạn khôi phục thủ công sớm. |
+| **Dedicated CPU Power Plan** | Clones your active plan into `TaskbarHero AFK`, disables Turbo Boost (`PERFBOOSTMODE = 0`), caps Max CPU (`35%–75%`, default `50%`), and sets `PERFEPP = 100%`. **Never modifies AC display timeout or lid-close action.** | Switches back to your exact original Power Plan (e.g., `Balanced`). |
+| **E-Core Affinity & EcoQoS** | Queries Intel Hybrid CPU topology via Win32 `GetSystemCpuSetInformation`, pins `TaskBarHero.exe` to efficiency cores (E-Cores), lowers priority to `Below Normal`, and enables Windows 11 **EcoQoS**. | Restores original Affinity Mask, Priority Class, and disables EcoQoS. |
+| **NVIDIA GPU Clock Cap** *(Admin)* | Caps GPU graphics clocks via `nvidia-smi -lgc 180,<max>` (default `480 MHz`) to drastically reduce idle wattage and heat. | Fully unlocks GPU clocks (`nvidia-smi -rgc`) back to factory boost behavior. |
+| **Smart Display Management** | **Auto-detects** Laptop eDP vs External HDMI/DisplayPort displays. Drops refresh rate to **`60 Hz`** (preserving resolution & DPI so macro coordinates never shift), lowers laptop brightness, or triggers optional **soft Standby** on external monitors without touching AC display timeout. | Restores original refresh rate (with automatic fallback to highest supported Hz if monitors were unplugged/switched) and original brightness. |
+| **Background GPU App Pause** | Temporarily closes **Lively Wallpaper** (default) and optionally `Discord` / `Microsoft Edge`. Never interferes with remote desktop software. | Automatically relaunches only the apps that were running prior to AFK mode. |
+| **Keep-Awake & Thermal Guard** | Asserts `ES_SYSTEM_REQUIRED` to prevent Modern Standby (S0) sleep when closing the lid. Displays a live thermal horizon gauge with configurable alert threshold. | Releases `ES_SYSTEM_REQUIRED` (`ES_CONTINUOUS`). |
+| **Scheduled Restore, Macro Stop & Safe Shutdown** | Supports **Countdown** (`2 / 4 / 6 / 8 / 12h` presets or custom) and **Clock Time** (`HH:MM`). Executes in strict safe order: **Stop Macro → Restore System → Gently close `TaskBarHero.exe` → Clean Windows shutdown with 30s cancel window**. | Automatically cancels active schedules if you restore manually early. |
 
 ---
 
-## Yêu cầu hệ thống
+## Requirements
 
-* **Hệ điều hành:** Windows 10 / Windows 11 (64-bit).
-* **Python:** Python 3.10 trở lên (sử dụng thuần thư viện chuẩn + `tkinter` + Win32 `ctypes`, **không cần cài thêm gói `pip` nào**).
-* **GPU (tùy chọn):** Driver NVIDIA (`nvidia-smi` trong PATH) để theo dõi và giới hạn xung nhịp GPU.
-* **Quyền Administrator:** Khuyến nghị chạy với quyền quản trị (các tệp `.bat` đi kèm tự động yêu cầu UAC) để bật đầy đủ tính năng khóa xung GPU và Power Plan.
+* **OS:** Windows 10 / Windows 11 (64-bit).
+* **Python:** Python 3.10+ (pure standard library + `tkinter` + Win32 `ctypes` — **zero third-party `pip` runtime dependencies**).
+* **GPU (optional):** NVIDIA driver with `nvidia-smi` in `PATH` for GPU telemetry and clock limiting.
+* **Administrator Privileges:** Recommended for GPU clock capping and Power Plan management (all `.bat` launchers and the standalone `.exe` request UAC elevation automatically).
 
 ---
 
-## Cài đặt & Sử dụng
+## Installation & Usage
 
-### 1. Tải mã nguồn
+### 1. Clone the Repository
 ```bash
 git clone https://github.com/<your-username>/taskbarhero_afk_optimizer.git
 cd taskbarhero_afk_optimizer
 ```
 
-### 2. Mở giao diện ứng dụng (Khuyên dùng)
-Nhấp đúp vào **`Start_AFK_Optimizer.bat`** ở thư mục gốc (tự nâng quyền Administrator và mở giao diện không hiện cửa sổ dòng lệnh).
+### 2. Launch the Desktop App (Recommended)
+Double-click **`Start_AFK_Optimizer.bat`** in the project root (automatically elevates to Administrator and opens the GUI with no console window).
 
-Hoặc chạy trực tiếp bằng Python:
+Or run directly via Python:
 ```powershell
 $env:PYTHONPATH = "src"
 python -m afk_optimizer
 ```
 
-### 3. Dùng dòng lệnh (CLI) hoặc Windows Task Scheduler
-* **Bật nhanh chế độ treo máy:** chạy `scripts\afk_on.bat` hoặc:
+### 3. Command-Line Interface (CLI) & Task Scheduler
+* **Enable AFK Mode:** run `scripts\afk_on.bat` or:
   ```powershell
   $env:PYTHONPATH = "src"
   python -m afk_optimizer.cli on
   ```
-* **Khôi phục trạng thái ban đầu:** chạy `scripts\afk_off.bat` hoặc:
+* **Restore Original State:** run `scripts\afk_off.bat` or:
   ```powershell
   $env:PYTHONPATH = "src"
   python -m afk_optimizer.cli off
   ```
-* **Khôi phục và tắt máy an toàn (chờ 30 giây):**
+* **Restore & Safe Shutdown (30s grace period):**
   ```powershell
   $env:PYTHONPATH = "src"
   python -m afk_optimizer.cli off --shutdown --delay 30
   ```
-* **Xem trạng thái hiện tại dạng JSON:**
+* **Print Live Status & Telemetry (JSON):**
   ```powershell
   $env:PYTHONPATH = "src"
   python -m afk_optimizer.cli status
   ```
 
-### 4. Chạy bộ kiểm thử tự động
+### 4. Build Standalone Windows Executable (`.exe`)
+Requires `pyinstaller` (`pip install pyinstaller`):
+```powershell
+scripts\build.bat
+```
+The compiled standalone executable is generated at `build\TaskbarHero_AFK_Optimizer.exe` (excluded from Git via `.gitignore`).
+
+### 5. Run Automated Tests
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
 ---
 
-## Cấu trúc dự án
+## Project Structure
 
 ```text
 taskbarhero_afk_optimizer/
 ├── src/
 │   └── afk_optimizer/
-│       ├── __init__.py          # Khai báo phiên bản package
-│       ├── __main__.py          # Điểm chạy `python -m afk_optimizer`
-│       ├── core.py              # Lõi tối ưu phần cứng, telemetry và khôi phục gốc
-│       ├── ui.py                # Giao diện WinUI hai khung nền ghi tối giản
-│       ├── widgets.py           # Các nút bo góc, công tắc gạt và thanh đo nhiệt độ
-│       └── cli.py               # Giao diện dòng lệnh (`on`, `off`, `status`)
+│       ├── __init__.py          # Package version (1.1.0)
+│       ├── __main__.py          # Entry point for `python -m afk_optimizer`
+│       ├── entry.py             # Entry point for PyInstaller standalone build
+│       ├── core.py              # Hardware optimizer, telemetry & atomic restore engine
+│       ├── ui.py                # Two-pane neutral-gray WinUI desktop interface
+│       ├── widgets.py           # RoundedButton, ToggleSwitch & ThermalHorizonBar
+│       └── cli.py               # Unified CLI (`on`, `off`, `status`)
 ├── scripts/
-│   ├── afk_on.bat               # Shortcut 1-click quyền Admin: bật chế độ treo máy
-│   └── afk_off.bat              # Shortcut 1-click quyền Admin: khôi phục ban đầu
+│   ├── afk_on.bat               # 1-click Admin shortcut: enable AFK mode
+│   ├── afk_off.bat              # 1-click Admin shortcut: restore original state
+│   └── build.bat                # 1-click PyInstaller build script -> build/
 ├── tests/
-│   ├── test_core.py             # Kiểm thử lõi tối ưu, khôi phục, màn rời & tắt máy an toàn
-│   ├── test_cli.py              # Kiểm thử giao diện dòng lệnh (`on`, `off`, `status`)
-│   ├── test_widgets.py          # Kiểm thử các thành phần giao diện WinUI
-│   └── test_ui.py               # Kiểm thử cửa sổ chính, hẹn giờ, macro & telemetry
-├── data/                        # (Đã gitignore) Lưu cục bộ config.json, state_backup.json, log
-├── Start_AFK_Optimizer.bat      # Launcher chính 1-click quyền Admin cho GUI
-├── pyproject.toml               # Cấu hình package chuẩn Python src-layout
-├── .gitignore                   # Bảo vệ riêng tư tuyệt đối khi publish repo công khai
+│   ├── test_core.py             # Core engine, display profiles & shutdown order tests
+│   ├── test_cli.py              # CLI commands & elevation tests
+│   ├── test_widgets.py          # Custom WinUI widget tests
+│   └── test_ui.py               # Desktop GUI, timer, macro & log sync tests
+├── data/                        # (gitignored) Local config.json, state_backup.json & logs
+├── build/                       # (gitignored) Compiled standalone .exe & build artifacts
+├── Start_AFK_Optimizer.bat      # Main 1-click Admin GUI launcher
+├── pyproject.toml               # Standard Python src-layout package configuration
+├── .gitignore                   # Excludes local data/, build/, caches & secrets
 └── README.md
 ```
 
-> **Riêng tư khi publish repo:** Toàn bộ dữ liệu cục bộ của máy bạn (`data/config.json`, `data/state_backup.json`, `data/afk_optimizer.log`) và các tệp tham chiếu cục bộ (`SKILL.md`) đều đã được loại trừ hoàn toàn trong `.gitignore`.
+---
+
+## Hardware Safety Guarantees
+
+1. **Atomic State Snapshot (`data/state_backup.json`):** Captures your exact pre-AFK configuration before touching any setting, and refuses to overwrite an active snapshot if AFK mode is already enabled.
+2. **Original Power Plan Untouched:** All CPU throttling applies exclusively to the cloned `TaskbarHero AFK` scheme; your default `Balanced` plan and AC display timeout (`VIDEOIDLE`) are never altered.
+3. **Crash & Power-Loss Safe:** Refresh rate changes (`ChangeDisplaySettingsW` with `flags=0`) and NVIDIA clock caps (`nvidia-smi -lgc`) are session-scoped — an unexpected reboot automatically reverts hardware to factory defaults.
+4. **Save-Safe Scheduled Shutdown:** Always executes **Stop Macro → Restore Hardware → Gentle `TaskBarHero.exe` Close (no `/F`) → Disk/Cloud Sync Pause → Clean `shutdown /s /t 30` (no `/f`)**.
 
 ---
 
-## Cơ chế đảm bảo an toàn phần cứng
+## Tips for Macro & Closed-Lid AFK Sessions
 
-1. **Sao lưu nguyên tử (`data/state_backup.json`):** Toàn bộ trạng thái gốc được chụp lại trước khi chỉnh bất kỳ thông số nào, và **không bao giờ bị ghi đè** khi chế độ treo máy đang bật sẵn.
-2. **Không sửa đổi Power Plan gốc:** Mọi tinh chỉnh CPU chỉ áp dụng trên plan riêng `TaskbarHero AFK`.
-3. **Tự hồi phục khi mất điện hoặc khởi động lại đột ngột:** Tần số quét màn hình (`ChangeDisplaySettingsW` flag `0`) và khóa xung GPU (`nvidia-smi -lgc`) đều là thiết lập tạm trong phiên nên hệ thống tự về mặc định hãng nếu khởi động lại bất ngờ.
-4. **Tắt máy không làm mất dữ liệu game:** Luôn thực thi đúng thứ tự **Dừng Macro → Khôi phục phần cứng → Đóng nhẹ `TaskBarHero.exe` (không ép `/F`) → Chờ lưu đĩa/Steam Cloud → `shutdown /s /t 30` (không `/f`)**.
-
----
-
-## Mẹo treo máy cùng Macro và gập nắp laptop
-
-* Bật **chế độ treo máy** trước khoảng 3 giây rồi mới chạy Macro để tránh 1 giây chớp màn hình lúc đổi tần số quét.
-* Kê cao mặt đáy laptop trên mặt phẳng cứng để khe hút gió thông thoáng khi gập nắp.
-* Kiểm tra Windows đã đặt `Close lid action (Plugged in) = Do nothing` và không bật khóa màn hình tự động (Lock Screen chặn thao tác chuột/phím của Macro).
-* Nếu dùng Macro (như TinyTask), chọn tệp `.exe` trong mục **Ứng dụng Macro** để công cụ tự dừng Macro trước khi khôi phục hoặc tắt máy.
+* Enable **AFK Mode** first and wait ~3 seconds before starting your macro so the `60 Hz` switch completes cleanly.
+* Elevate the rear of the laptop on a flat, hard surface to keep bottom intake vents unobstructed while the lid is closed.
+* Ensure Windows is configured with `Close lid action (Plugged in) = Do nothing` and no automatic Lock Screen (Windows blocks macro input when locked).
+* Configure your macro executable (e.g., `tinytask.exe`) in the **Macro** section so it automatically stops before restoring or shutting down.
 
 ---
 
-## Miễn trừ trách nhiệm
+## Disclaimer
 
-Công cụ chỉ sử dụng các API và lệnh chính thức của Windows (`powercfg`, Win32 API, WMI) và driver NVIDIA (`nvidia-smi`), không can thiệp vào bộ nhớ hay tệp tin của game. Hãy theo dõi nhiệt độ thực tế trong vài phút đầu để chọn mức giới hạn CPU/GPU phù hợp nhất với mẫu laptop của bạn.
+This utility exclusively uses official Windows interfaces (`powercfg`, Win32 APIs, WMI) and NVIDIA's official management CLI (`nvidia-smi`). It never reads, patches, or injects into game memory or files. Because thermal designs vary across laptops, monitor your live temperatures during initial runs to dial in the ideal CPU/GPU limits for your machine.

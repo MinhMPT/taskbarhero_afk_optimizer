@@ -36,6 +36,7 @@ build/
 dist/
 *.egg-info/
 *.spec
+*.exe
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

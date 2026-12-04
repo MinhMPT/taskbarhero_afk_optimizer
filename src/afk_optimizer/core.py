@@ -35,8 +35,13 @@ from typing import Any, Callable, Optional
 # Paths & Constants
 # ---------------------------------------------------------------------------
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-SRC_DIR = PROJECT_ROOT / "src"
+if getattr(sys, "frozen", False):
+    PROJECT_ROOT = Path(sys.executable).resolve().parent
+    SRC_DIR = PROJECT_ROOT
+else:
+    PROJECT_ROOT = Path(__file__).resolve().parents[2]
+    SRC_DIR = PROJECT_ROOT / "src"
+
 DATA_DIR = PROJECT_ROOT / "data"
 CONFIG_FILE = DATA_DIR / "config.json"
 BACKUP_FILE = DATA_DIR / "state_backup.json"
@@ -318,7 +323,13 @@ def relaunch_as_admin(
     script_path: Optional[str] = None,
     extra_args: Optional[list[str]] = None,
 ) -> bool:
-    """Request UAC elevation to relaunch this package or script as Administrator."""
+    """Request UAC elevation to relaunch this package, frozen exe, or script as Administrator."""
+    if getattr(sys, "frozen", False):
+        args = extra_args or []
+        param_str = " ".join(f'"{a}"' if " " in a else a for a in args)
+        rc = shell32.ShellExecuteW(None, "runas", sys.executable, param_str, str(PROJECT_ROOT), 1)
+        return rc > 32
+
     if module_args:
         # Ensure src/ is on sys.path even if PYTHONPATH is not preserved by UAC
         mod_name = "afk_optimizer"
