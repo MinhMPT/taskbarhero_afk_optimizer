@@ -133,10 +133,10 @@ class AFKOptimizerApp:
         self.var_thermal_limit = tk.IntVar(value=self.config.thermal_alert_temp_c)
 
         self.var_timer_mode = tk.StringVar(value=self.config.timer_mode)
-        self.var_timer_hours = tk.IntVar(value=self.config.timer_hours)
-        self.var_timer_minutes = tk.IntVar(value=self.config.timer_minutes)
-        self.var_clock_hour = tk.IntVar(value=self.config.timer_clock_hour)
-        self.var_clock_minute = tk.IntVar(value=self.config.timer_clock_minute)
+        self.var_timer_hours = tk.StringVar(value=str(self.config.timer_hours))
+        self.var_timer_minutes = tk.StringVar(value=str(self.config.timer_minutes))
+        self.var_clock_hour = tk.StringVar(value=f"{self.config.timer_clock_hour:02d}")
+        self.var_clock_minute = tk.StringVar(value=f"{self.config.timer_clock_minute:02d}")
         self.var_timer_shutdown = tk.BooleanVar(value=self.config.timer_shutdown_after_restore)
         self.var_timer_close_game = tk.BooleanVar(value=self.config.timer_graceful_close_game)
         self.var_stop_macro = tk.BooleanVar(value=self.config.enable_stop_macro_on_restore)
@@ -170,6 +170,7 @@ class AFKOptimizerApp:
             )
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.report_callback_exception = self._handle_tk_exception
 
         self.telemetry_thread = threading.Thread(target=self._telemetry_loop, daemon=True)
         self.telemetry_thread.start()
@@ -731,7 +732,7 @@ class AFKOptimizerApp:
         r5 = self._make_flat_setting(
             page,
             "Tạm đóng ứng dụng chạy nền",
-            "Tắt Lively Wallpaper và mở lại khi khôi phục. Luôn giữ DeskIn hoạt động.",
+            "Tắt Lively Wallpaper và mở lại khi khôi phục. Không đóng phần mềm điều khiển từ xa.",
             self.var_stop_lively,
         )
         for var, txt in [(self.var_stop_edge, "Edge"), (self.var_stop_discord, "Discord")]:
@@ -864,29 +865,42 @@ class AFKOptimizerApp:
                     left_indicator=None,
                 )
 
+    @staticmethod
+    def _safe_int(var: tk.Variable, default: int, lo: int, hi: int) -> int:
+        """Safely parse base-10 integer from Tk variables (avoids Tcl '08'/'09' octal error and empty-field crash)."""
+        try:
+            raw = str(var.get()).strip()
+            val = int(float(raw)) if "." in raw else int(raw, 10)
+        except Exception:
+            val = default
+        return max(lo, min(hi, val))
+
+    def _handle_tk_exception(self, exc_type: Any, exc_val: Any, _exc_tb: Any) -> None:
+        self._append_log(f"Lỗi giao diện ({exc_type.__name__}): {exc_val}", persist=True)
+
     def _save_config(self) -> None:
         self.config.enable_cpu_power_plan = bool(self.var_cpu_plan.get())
-        self.config.cpu_max_state_percent = int(self.var_cpu_max.get())
+        self.config.cpu_max_state_percent = self._safe_int(self.var_cpu_max, 50, 35, 75)
         self.config.enable_process_optimize = bool(self.var_proc_opt.get())
-        self.config.ecore_count = int(self.var_ecore_count.get())
+        self.config.ecore_count = self._safe_int(self.var_ecore_count, 4, 1, self.max_ecores)
         self.config.enable_ecoqos = bool(self.var_ecoqos.get())
         self.config.enable_gpu_clock_lock = bool(self.var_gpu_lock.get())
-        self.config.gpu_max_clock_mhz = int(self.var_gpu_max_mhz.get())
+        self.config.gpu_max_clock_mhz = self._safe_int(self.var_gpu_max_mhz, 480, 300, 900)
         self.config.display_profile_mode = str(self.var_display_mode.get())
         self.config.enable_refresh_rate_drop = bool(self.var_refresh_drop.get())
         self.config.enable_brightness_drop = bool(self.var_brightness_drop.get())
-        self.config.target_brightness_percent = int(self.var_brightness_val.get())
+        self.config.target_brightness_percent = self._safe_int(self.var_brightness_val, 5, 0, 30)
         self.config.enable_external_standby_on_afk = bool(self.var_ext_standby.get())
         self.config.enable_stop_lively = bool(self.var_stop_lively.get())
         self.config.enable_stop_discord = bool(self.var_stop_discord.get())
         self.config.enable_stop_edge = bool(self.var_stop_edge.get())
         self.config.enable_keep_awake = bool(self.var_keep_awake.get())
-        self.config.thermal_alert_temp_c = int(self.var_thermal_limit.get())
+        self.config.thermal_alert_temp_c = self._safe_int(self.var_thermal_limit, 68, 60, 88)
         self.config.timer_mode = str(self.var_timer_mode.get())
-        self.config.timer_hours = max(0, min(24, int(self.var_timer_hours.get())))
-        self.config.timer_minutes = max(0, min(59, int(self.var_timer_minutes.get())))
-        self.config.timer_clock_hour = max(0, min(23, int(self.var_clock_hour.get())))
-        self.config.timer_clock_minute = max(0, min(59, int(self.var_clock_minute.get())))
+        self.config.timer_hours = self._safe_int(self.var_timer_hours, 6, 0, 24)
+        self.config.timer_minutes = self._safe_int(self.var_timer_minutes, 0, 0, 59)
+        self.config.timer_clock_hour = self._safe_int(self.var_clock_hour, 6, 0, 23)
+        self.config.timer_clock_minute = self._safe_int(self.var_clock_minute, 30, 0, 59)
         self.config.timer_shutdown_after_restore = bool(self.var_timer_shutdown.get())
         self.config.timer_graceful_close_game = bool(self.var_timer_close_game.get())
         self.config.enable_stop_macro_on_restore = bool(self.var_stop_macro.get())
@@ -1000,8 +1014,8 @@ class AFKOptimizerApp:
 
     def _apply_preset_hours(self, hours: int) -> None:
         self.var_timer_mode.set("countdown")
-        self.var_timer_hours.set(hours)
-        self.var_timer_minutes.set(0)
+        self.var_timer_hours.set(str(hours))
+        self.var_timer_minutes.set("0")
         self._save_config()
 
     def _sync_timer_ui(self) -> None:

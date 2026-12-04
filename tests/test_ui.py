@@ -24,12 +24,12 @@ class DesktopGuiTests(unittest.TestCase):
             "gpu_power_w": 10.1,
             "gpu_pstate": "P4",
             "gpu_clock_mhz": 240,
-            "gpu_vram_used_mb": 1896,
-            "gpu_vram_total_mb": 8151,
+            "gpu_vram_used_mb": 1500,
+            "gpu_vram_total_mb": 8192,
             "cpu_total_pct": 14,
             "cpu_perf_pct": 58,
             "tbh_running": True,
-            "tbh_ram_mb": 590,
+            "tbh_ram_mb": 500,
             "tbh_cpu_thread_pct": 50,
             "display_hz": 240 if external else 180,
             "display_res": "1920x1080" if external else "2560x1600",
@@ -37,7 +37,7 @@ class DesktopGuiTests(unittest.TestCase):
             "brightness_pct": None if external else 100,
             "power_plan_name": "Balanced",
             "battery_pct": 100,
-            "battery_full_mwh": 78000,
+            "battery_full_mwh": 60000,
             "battery_online": True,
         }
 
@@ -79,7 +79,7 @@ class DesktopGuiTests(unittest.TestCase):
 
                 # Timer presets, countdown start, label update, cancel, and clock mode
                 gui._apply_preset_hours(8)
-                self.assertEqual(gui.var_timer_hours.get(), 8)
+                self.assertEqual(gui.var_timer_hours.get(), "8")
                 gui._on_timer_toggle()
                 self.assertIsNotNone(gui.timer_target_dt)
                 gui._update_timer_label()
@@ -87,12 +87,17 @@ class DesktopGuiTests(unittest.TestCase):
                 gui._on_timer_toggle()
                 self.assertIsNone(gui.timer_target_dt)
 
+                # Regression test: leading-zero '09' and '08' (invalid Tcl octals!) and empty spinbox must NEVER crash
                 gui.var_timer_mode.set("clock")
-                gui.var_clock_hour.set(6)
-                gui.var_clock_minute.set(30)
+                gui.var_clock_hour.set("09")
+                gui.var_clock_minute.set("08")
+                gui.var_timer_hours.set("")
+                gui._save_config()
+                self.assertEqual(gui.config.timer_clock_hour, 9)
+                self.assertEqual(gui.config.timer_clock_minute, 8)
                 gui._on_timer_toggle()
                 self.assertIsNotNone(gui.timer_target_dt)
-                self.assertEqual((gui.timer_target_dt.hour, gui.timer_target_dt.minute), (6, 30))
+                self.assertEqual((gui.timer_target_dt.hour, gui.timer_target_dt.minute), (9, 8))
                 gui._on_timer_toggle()
 
                 # Abort shutdown button workflow

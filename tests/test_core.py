@@ -182,12 +182,12 @@ class OptimizerEngineTests(unittest.TestCase):
             mock.patch.object(
                 core,
                 "find_processes_by_name",
-                return_value=[{"pid": 28556, "name": "TaskBarHero.exe", "path": "TaskBarHero.exe"}],
+                return_value=[{"pid": 1001, "name": "TaskBarHero.exe", "path": "TaskBarHero.exe"}],
             ),
             mock.patch.object(
                 core,
                 "get_process_state",
-                return_value={"pid": 28556, "priority_class": 32, "affinity_mask": 0xFFFFFF, "system_mask": 0xFFFFFF},
+                return_value={"pid": 1001, "priority_class": 32, "affinity_mask": 0xFFFFFF, "system_mask": 0xFFFFFF},
             ),
             mock.patch.object(
                 core,
@@ -308,7 +308,7 @@ class OptimizerEngineTests(unittest.TestCase):
                 ok3, _ = eng.disable_afk()
                 self.assertTrue(ok3)
                 self.assertFalse(eng.is_afk_active())
-                self.assertIn("proc:28556:FFFFFF:False", events)
+                self.assertIn("proc:1001:FFFFFF:False", events)
                 self.assertIn("gpu_off", events)
                 self.assertIn("plan_off:381b4222-f694-41f0-9685-ff5bb260df2e", events)
                 self.assertIn("hz:180:hi=True", events)
