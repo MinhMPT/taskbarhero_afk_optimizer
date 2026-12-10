@@ -9,6 +9,26 @@
 
 ---
 
+## Disclaimer, Warnings & Important Notes
+
+> [!WARNING]
+> **Use at Your Own Risk — Hardware & Thermal Responsibility**
+> This tool modifies Windows Power Plans, CPU performance limits, NVIDIA GPU clock caps, per-app FPS limits, display refresh rates, and scheduled system shutdowns. While all changes are session-safe or atomically backed up before applying, **thermal designs, cooling capability, and driver behavior vary across laptops**. Always monitor your CPU/GPU temperatures during initial runs and never block laptop intake vents.
+
+> [!CAUTION]
+> **Closed-Lid & Scheduled Shutdown Warnings**
+> - **Closed-lid airflow:** Some laptops draw intake air through the keyboard deck or vent heat upward toward the screen. Always place the laptop on a hard, flat surface with the rear elevated if running closed-lid, and keep an eye on temperatures.
+> - **Scheduled shutdown (`shutdown /s /t 30`):** Ensure all unsaved work in other applications is saved before enabling the auto-shutdown timer.
+> - **Macro automation:** If you pair AFK sessions with a macro tool (e.g., `tinytask.exe`), configure it under **Macro** so it stops automatically before system restoration or shutdown — otherwise active mouse/keyboard playback may click unintended windows.
+
+> [!IMPORTANT]
+> **No Game Memory Modification & Required Privileges**
+> - This utility **never** reads, patches, hooks, or injects into game memory or game files; it exclusively uses official Windows APIs (`powercfg`, Win32 `ctypes`, WMI) and official NVIDIA interfaces (`nvidia-smi`, `nvapi64.dll` DRS).
+> - **Administrator privileges** are required for NVIDIA GPU clock capping (`nvidia-smi -lgc`) and Power Plan management.
+> - For external **DisplayPort** monitors, pressing the physical monitor power button may trigger an HPD disconnect; enable **Standby màn rời (Soft Standby)** in Settings instead.
+
+---
+
 ## Why This Tool?
 
 Although **TBH: Task Bar Hero** is a compact pixel idle RPG sitting on your Windows taskbar, it runs on the **Unity Engine** and continuously composites overlays through the Windows Desktop Window Manager (DWM). On modern laptops — especially gaming laptops running in **dGPU-Only** mode with high-refresh-rate displays — leaving the game running for 8–12 hours a day often causes:
@@ -27,7 +47,7 @@ Although **TBH: Task Bar Hero** is a compact pixel idle RPG sitting on your Wind
 | :--- | :--- | :--- |
 | **Dedicated CPU Power Plan** | Clones your active plan into `TaskbarHero AFK`, disables Turbo Boost (`PERFBOOSTMODE = 0`), caps Max CPU (`35%–75%`, default `50%`), and sets `PERFEPP = 100%`. **Never modifies AC display timeout or lid-close action.** | Switches back to your exact original Power Plan (e.g., `Balanced`). |
 | **E-Core Affinity & EcoQoS** | Queries Intel Hybrid CPU topology via Win32 `GetSystemCpuSetInformation`, pins `TaskBarHero.exe` to efficiency cores (E-Cores), lowers priority to `Below Normal`, and enables Windows 11 **EcoQoS**. | Restores original Affinity Mask, Priority Class, and disables EcoQoS. |
-| **NVIDIA GPU Clock Cap** *(Admin)* | Caps GPU graphics clocks via `nvidia-smi -lgc 180,<max>` (default `480 MHz`) to drastically reduce idle wattage and heat. | Fully unlocks GPU clocks (`nvidia-smi -rgc`) back to factory boost behavior. |
+| **NVIDIA GPU Clock & Game FPS Cap** *(Admin / DRS)* | Caps GPU graphics clocks via `nvidia-smi -lgc 180,<max>` (default `480 MHz`) and lets you choose between **30 FPS cap** (via NVIDIA DRS profile for `TaskBarHero.exe`) or **Keep original FPS**. | Fully unlocks GPU clocks (`nvidia-smi -rgc`) and restores original per-app FPS profile settings. |
 | **Smart Display Management** | **Auto-detects** Laptop eDP vs External HDMI/DisplayPort displays. Drops refresh rate to **`60 Hz`** (preserving resolution & DPI so macro coordinates never shift), lowers laptop brightness, or triggers optional **soft Standby** on external monitors without touching AC display timeout. | Restores original refresh rate (with automatic fallback to highest supported Hz if monitors were unplugged/switched) and original brightness. |
 | **Background GPU App Pause** | Temporarily closes **Lively Wallpaper** (default) and optionally `Discord` / `Microsoft Edge`. Never interferes with remote desktop software. | Automatically relaunches only the apps that were running prior to AFK mode. |
 | **Keep-Awake & Thermal Guard** | Asserts `ES_SYSTEM_REQUIRED` to prevent Modern Standby (S0) sleep when closing the lid. Displays a live thermal horizon gauge with configurable alert threshold. | Releases `ES_SYSTEM_REQUIRED` (`ES_CONTINUOUS`). |
@@ -144,9 +164,3 @@ taskbarhero_afk_optimizer/
 * Elevate the rear of the laptop on a flat, hard surface to keep bottom intake vents unobstructed while the lid is closed.
 * Ensure Windows is configured with `Close lid action (Plugged in) = Do nothing` and no automatic Lock Screen (Windows blocks macro input when locked).
 * Configure your macro executable (e.g., `tinytask.exe`) in the **Macro** section so it automatically stops before restoring or shutting down.
-
----
-
-## Disclaimer
-
-This utility exclusively uses official Windows interfaces (`powercfg`, Win32 APIs, WMI) and NVIDIA's official management CLI (`nvidia-smi`). It never reads, patches, or injects into game memory or files. Because thermal designs vary across laptops, monitor your live temperatures during initial runs to dial in the ideal CPU/GPU limits for your machine.
