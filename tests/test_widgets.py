@@ -35,12 +35,14 @@ from afk_optimizer.widgets import (  # noqa: E402
     ACCENT_CORAL,
     FluentInfoBar,
     FluentNavigationRail,
+    FluentPageHeader,
     FluentSearchBox,
     FluentSlider,
     RoundedButton,
     SegmentedControl,
     SettingsExpander,
     SmoothScrollFrame,
+    SparklineChart,
     StatusPulseDot,
     ThermalHorizonBar,
     ToastBanner,
@@ -261,7 +263,14 @@ class WidgetsTests(unittest.TestCase):
 
         sf = SmoothScrollFrame(self.root)
         sf.pack(fill=tk.BOTH, expand=True)
+        sf.set_layout_frozen(True)
+        sf.set_layout_frozen(False)
         sf.scroll_to_top(animate=False)
+
+        hdr = FluentPageHeader(self.root, title="Overview", subtitle="Status", fonts=self.fonts)
+        hdr.pack(fill=tk.X)
+        hdr.play_entrance()
+        hdr.play_entrance()
 
         dot = StatusPulseDot(self.root)
         dot.set_state("#F7C348", pulse=True)
@@ -271,6 +280,58 @@ class WidgetsTests(unittest.TestCase):
         toast.show("Saved", severity="success", hold_ms=100)
         toast.hide()
         self.root.update()
+
+    def test_sparkline_chart_empty_single_multi_and_clear(self) -> None:
+        sp = SparklineChart(self.root, title="GPU Temp", unit=" °C", y_min=20.0, y_max=90.0, max_points=10, fonts=self.fonts)
+        sp.pack(fill=tk.X)
+        self.root.update()
+        sp.push(None)
+        sp.push(42)
+        self.root.update()
+        for v in range(40, 52):
+            sp.push(v)
+        self.assertEqual(len(sp._values), 10)
+        sp.set_history([35.0, 35.0, 35.0])
+        self.root.update()
+        sp.clear()
+        self.assertEqual(sp._values, [])
+        self.root.update()
+
+    def test_resize_avoids_thermal_rebuild_and_defers_hidden_sparkline(self) -> None:
+        bar = ThermalHorizonBar(self.root)
+        bar.pack(fill=tk.X)
+        self.root.update()
+        orig_ids = (bar._lbl_left, bar._lbl_right, bar._track_id, bar._fill_id)
+        bar._resize_geometry(520)
+        self.assertEqual((bar._lbl_left, bar._lbl_right, bar._track_id, bar._fill_id), orig_ids)
+        self.assertEqual(bar._width, 520)
+
+        # Hidden SparklineChart marks dirty instead of redrawing eagerly
+        sp = SparklineChart(self.root, title="CPU", unit="%", fonts=self.fonts)
+        sp.pack(fill=tk.X)
+        self.root.update()
+        sp._dirty = False
+        sp.push(42.0)
+        self.assertFalse(sp.winfo_viewable())
+        self.assertTrue(sp._dirty)
+        sp.redraw_if_dirty()
+        # Still hidden so stays dirty until mapped/viewable
+        self.assertTrue(sp._dirty)
+
+        # SettingsExpander toggles body_frame directly without clip frame animation
+        exp = SettingsExpander(self.root, title="Section", expanded=True, fonts=self.fonts)
+        exp.add_row("Row", "Detail")
+        exp.pack(fill=tk.X)
+        self.assertFalse(hasattr(exp, "_body_clip"))
+        self.assertEqual(exp.body_frame.winfo_manager(), "pack")
+        exp.set_expanded(False, animate=False)
+        self.assertEqual(exp.body_frame.winfo_manager(), "")
+        exp.set_expanded(True, animate=True)
+        self.assertEqual(exp.body_frame.winfo_manager(), "pack")
+
+        sf = SmoothScrollFrame(self.root)
+        sf.prepare_immediate_resize()
+        self.assertTrue(sf._sync_next_resize)
 
 
 if __name__ == "__main__":

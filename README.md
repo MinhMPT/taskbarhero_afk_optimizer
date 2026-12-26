@@ -50,7 +50,10 @@ Although **TBH: Task Bar Hero** is a compact pixel idle RPG sitting on your Wind
 | **NVIDIA GPU Clock & Game FPS Cap** *(Admin / DRS)* | Caps GPU graphics clocks via `nvidia-smi -lgc 180,<max>` (default `480 MHz`) and lets you choose between **30 FPS cap** (via NVIDIA DRS profile for `TaskBarHero.exe`) or **Keep original FPS**. | Fully unlocks GPU clocks (`nvidia-smi -rgc`) and restores original per-app FPS profile settings. |
 | **Smart Display Management** | **Auto-detects** Laptop eDP vs External HDMI/DisplayPort displays. Drops refresh rate to **`60 Hz`** (preserving resolution & DPI so macro coordinates never shift), lowers laptop brightness, or triggers optional **soft Standby** on external monitors without touching AC display timeout. | Restores original refresh rate (with automatic fallback to highest supported Hz if monitors were unplugged/switched) and original brightness. |
 | **Background GPU App Pause** | Temporarily closes **Lively Wallpaper** (default) and optionally `Discord` / `Microsoft Edge`. Never interferes with remote desktop software. | Automatically relaunches only the apps that were running prior to AFK mode. |
-| **Keep-Awake & Thermal Guard** | Asserts `ES_SYSTEM_REQUIRED` to prevent Modern Standby (S0) sleep when closing the lid. Displays a live thermal horizon gauge with configurable alert threshold. | Releases `ES_SYSTEM_REQUIRED` (`ES_CONTINUOUS`). |
+| **Keep-Awake & 2-Tier Active Safety** | Asserts `ES_SYSTEM_REQUIRED` to prevent Modern Standby (S0) sleep when closing the lid. Tier 1 thermal alerts warn via log/toast/tray; Tier 2 emergency protection (sustained overheat or AC power loss + low battery) stops Macro → restores hardware → gently closes `TaskBarHero.exe` (+ optional safe shutdown). | Releases `ES_SYSTEM_REQUIRED` (`ES_CONTINUOUS`). |
+| **System Specs Tab & Live Sparklines** | Dedicated **Thông số hệ thống** page with full static specs (OS/BIOS, CPU P/E-Core & cache, RAM sticks, GPU/driver/PCIe, displays & supported Hz, battery health/wear/cycles, disks, network, game process), 4 live 15-minute Sparkline charts, and 1-click Markdown report copy. | Always live. |
+| **Presets, Custom Apps & Audio Mute** | 1-click **Day / Night / Custom** presets, custom `.exe` background app list (protected OS/remote-desktop blocklist), and exact Core Audio mute/restore (per-app `TaskBarHero.exe` or master endpoint). | Restores exact mute state & relaunches closed apps. |
+| **System Tray & Session History** | Pure Win32 System Tray (`Shell_NotifyIconW`) keeps monitoring & timers running when minimized, plus balloon notifications, live session summary (duration, GPU Min/Avg/Max, Wh & estimated savings), and 20-session history (`data/session_history.json`). | Full exit via Tray right-click menu. |
 | **Scheduled Restore, Macro Stop & Safe Shutdown** | Supports **Countdown** (`2 / 4 / 6 / 8 / 12h` presets or custom) and **Clock Time** (`HH:MM`). Executes in strict safe order: **Stop Macro → Restore System → Gently close `TaskBarHero.exe` → Clean Windows shutdown with 30s cancel window**. | Automatically cancels active schedules if you restore manually early. |
 
 ---
@@ -101,6 +104,8 @@ python -m afk_optimizer
   ```powershell
   $env:PYTHONPATH = "src"
   python -m afk_optimizer.cli status
+  # Include full static hardware specs:
+  python -m afk_optimizer.cli status --full
   ```
 
 ### 4. Build Standalone Windows Executable (`.exe`)
@@ -127,6 +132,10 @@ taskbarhero_afk_optimizer/
 │       ├── __main__.py          # Entry point for `python -m afk_optimizer`
 │       ├── entry.py             # Entry point for PyInstaller standalone build
 │       ├── core.py              # Hardware optimizer, telemetry & atomic restore engine
+│       ├── sysinfo.py           # Zero-dependency static/live system specs & report formatter
+│       ├── audio.py             # Pure ctypes Windows Core Audio COM mute/restore wrappers
+│       ├── sessions.py          # Presets, SessionTracker/history & 2-tier ActiveSafetyGuard
+│       ├── tray.py              # Pure Win32 Shell_NotifyIconW tray icon & notifications
 │       ├── theme.py             # WinUI 3 Dark/Light palettes, fonts, DWM & app icon helpers
 │       ├── animator.py          # Unified 60 FPS animation engine & easing curves
 │       ├── ui.py                # Windows 11 Settings / PowerToys Fluent desktop interface

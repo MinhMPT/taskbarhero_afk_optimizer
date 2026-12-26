@@ -14,7 +14,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import afk_optimizer  # noqa: E402
-from afk_optimizer import core  # noqa: E402
+from afk_optimizer import audio, core  # noqa: E402
 
 
 class PackageAndConfigTests(unittest.TestCase):
@@ -283,6 +283,21 @@ class OptimizerEngineTests(unittest.TestCase):
                 "initiate_safe_shutdown",
                 side_effect=lambda delay_seconds=30: (events.append(f"shutdown:{delay_seconds}"), (True, "OK"))[1],
             ),
+            mock.patch.object(
+                audio,
+                "mute_process_audio",
+                side_effect=lambda pids: (events.append(f"mute_app:{pids}"), (True, {"mode": "app", "prev_sessions": {str(p): False for p in pids}}, "OK"))[1],
+            ),
+            mock.patch.object(
+                audio,
+                "mute_master_audio",
+                side_effect=lambda: (events.append("mute_master"), (True, {"mode": "master", "prev_muted": False}, "OK"))[1],
+            ),
+            mock.patch.object(
+                audio,
+                "restore_audio_mute",
+                side_effect=lambda snap: (events.append("unmute"), (True, "OK"))[1],
+            ),
             mock.patch.object(core.time, "sleep"),
         ]
 
@@ -391,6 +406,48 @@ class OptimizerEngineTests(unittest.TestCase):
                 self.assertLess(events.index("gpu_off"), events.index("close_game:TaskBarHero.exe"))
                 self.assertLess(events.index("plan_off:381b4222-f694-41f0-9685-ff5bb260df2e"), events.index("close_game:TaskBarHero.exe"))
                 self.assertLess(events.index("hz:180:hi=True"), events.index("close_game:TaskBarHero.exe"))
+                self.assertLess(events.index("close_game:TaskBarHero.exe"), events.index("shutdown:30"))
+
+    def test_protected_process_blocklist_and_custom_apps(self) -> None:
+        self.assertTrue(core.is_protected_process_name("explorer.exe"))
+        self.assertTrue(core.is_protected_process_name("C:\\Games\\TaskBarHero.exe"))
+        self.assertTrue(core.is_protected_process_name("AnyDesk.exe"))
+        self.assertTrue(core.is_protected_process_name("rustdesk.exe"))
+        self.assertFalse(core.is_protected_process_name("C:\\Apps\\Spotify.exe"))
+        self.assertIsNone(core.stop_custom_background_app("explorer.exe"))
+
+    def test_custom_apps_audio_mute_and_emergency_sequence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            events: list[str] = []
+            with contextlib.ExitStack() as stack:
+                for p in self._base_patches(Path(td), events):
+                    stack.enter_context(p)
+                stack.enter_context(
+                    mock.patch.object(
+                        core,
+                        "stop_custom_background_app",
+                        side_effect=lambda a: (events.append(f"stop_custom:{a}"), {"key": "custom:spotify.exe", "label": "spotify.exe", "launch_type": "exe", "target": a})[1],
+                    )
+                )
+                cfg = core.OptimizerConfig(
+                    macro_exe_path="tinytask.exe",
+                    custom_background_apps=["C:\\Apps\\Spotify.exe", "explorer.exe"],
+                    audio_mute_mode="master",
+                )
+                eng = core.AFKOptimizerEngine(cfg)
+                ok, _ = eng.enable_afk()
+                self.assertTrue(ok)
+                self.assertIn("stop_custom:C:\\Apps\\Spotify.exe", events)
+                self.assertNotIn("stop_custom:explorer.exe", events)
+                self.assertIn("mute_master", events)
+
+                events.clear()
+                ok_emg, _ = eng.execute_emergency_protection("Quá nhiệt GPU khẩn cấp", do_shutdown=True)
+                self.assertTrue(ok_emg)
+                self.assertFalse(eng.is_afk_active())
+                self.assertEqual(events[0], "stop_macro:tinytask.exe")
+                self.assertIn("unmute", events)
+                self.assertLess(events.index("gpu_off"), events.index("close_game:TaskBarHero.exe"))
                 self.assertLess(events.index("close_game:TaskBarHero.exe"), events.index("shutdown:30"))
 
 

@@ -269,14 +269,24 @@ class OptimizerConfig:
     target_brightness_percent: int = 5
     enable_external_standby_on_afk: bool = False  # Soft-standby external display without HPD disconnect
 
-    # Layer 5: Background GPU Apps
+    # Layer 5: Background GPU Apps & Custom Apps
     enable_stop_lively: bool = True
     enable_stop_discord: bool = False
     enable_stop_edge: bool = False
+    custom_background_apps: list[str] = field(default_factory=list)
 
-    # Layer 6: Keep-Awake & Thermal Guard
+    # Layer 5b: Audio Mute
+    audio_mute_mode: str = "app"         # "none", "app", or "master"
+
+    # Layer 6: Keep-Awake & 2-Tier Active Safety Guard
     enable_keep_awake: bool = True
     thermal_alert_temp_c: int = 72
+    enable_thermal_emergency: bool = True
+    thermal_emergency_temp_c: int = 82
+    thermal_emergency_hold_sec: int = 20
+    thermal_emergency_shutdown: bool = False
+    enable_battery_guard: bool = True
+    battery_guard_min_pct: int = 20
 
     # Layer 7: Scheduled Auto-Restore, Macro Stop & Safe Shutdown
     timer_mode: str = "countdown"       # "countdown" or "clock"
@@ -290,7 +300,9 @@ class OptimizerConfig:
     enable_stop_macro_on_restore: bool = True
     macro_exe_path: str = ""            # Path or executable name, e.g. tinytask.exe
 
-    # UI Preferences
+    # Presets & UI Preferences
+    preset_name: str = "custom"         # "day", "night", or "custom"
+    minimize_to_tray_on_close: bool = True
     ui_theme: str = "dark"              # "dark" or "light"
 
     def save(self, path: Optional[Path] = None) -> None:
@@ -1155,6 +1167,62 @@ def stop_background_app(app_key: str) -> Optional[dict[str, Any]]:
     return None
 
 
+PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset({
+    "system",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "svchost.exe",
+    "winlogon.exe",
+    "explorer.exe",
+    "dwm.exe",
+    "taskmgr.exe",
+    "taskbarhero.exe",
+    "anydesk.exe",
+    "teamviewer.exe",
+    "teamviewer_service.exe",
+    "rustdesk.exe",
+    "mstsc.exe",
+    "parsec.exe",
+    "parsecd.exe",
+    "sunshine.exe",
+    "ultraviewer_desktop.exe",
+})
+
+
+def is_protected_process_name(name_or_path: str) -> bool:
+    """Return True if process is critical OS/game/remote-desktop and must never be auto-closed."""
+    name = Path((name_or_path or "").strip().strip('"')).name.lower()
+    if name and not name.endswith(".exe") and name != "system":
+        name += ".exe"
+    return name in PROTECTED_PROCESS_NAMES
+
+
+def stop_custom_background_app(exe_or_path: str) -> Optional[dict[str, Any]]:
+    """Safely stop a user-configured background `.exe` and return metadata to relaunch it."""
+    raw = (exe_or_path or "").strip().strip('"')
+    if not raw or is_protected_process_name(raw):
+        return None
+    exe_name = Path(raw).name
+    if not exe_name.lower().endswith(".exe"):
+        exe_name += ".exe"
+    procs = find_processes_by_name(exe_name)
+    if not procs:
+        return None
+    exe_path = next((p["path"] for p in procs if p.get("path")), "")
+    if not exe_path and ("\\" in raw or "/" in raw) and os.path.exists(raw):
+        exe_path = raw
+    _run_cmd(["taskkill", "/IM", exe_name, "/T", "/F"])
+    return {
+        "key": f"custom:{exe_name.lower()}",
+        "label": exe_name,
+        "launch_type": "exe",
+        "target": exe_path,
+    }
+
+
 def restart_background_app(entry: dict[str, Any]) -> tuple[bool, str]:
     label = entry.get("label", entry.get("key", "App"))
     launch_type = entry.get("launch_type")
@@ -1269,23 +1337,58 @@ def abort_shutdown() -> tuple[bool, str]:
 # Live Telemetry Reader
 # ---------------------------------------------------------------------------
 
+def _parse_nv_float(raw: str) -> Optional[float]:
+    s = (raw or "").strip()
+    if not s or "n/a" in s.lower() or "not supported" in s.lower():
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _parse_nv_int(raw: str) -> Optional[int]:
+    val = _parse_nv_float(raw)
+    return int(round(val)) if val is not None else None
+
+
 def read_telemetry(target_process_name: str = "TaskBarHero.exe") -> dict[str, Any]:
+    from . import sysinfo
+
     data: dict[str, Any] = {
         "timestamp": datetime.now().strftime("%H:%M:%S"),
+        "gpu_name": None,
+        "gpu_driver": None,
         "gpu_temp_c": None,
         "gpu_power_w": None,
+        "gpu_power_limit_w": None,
         "gpu_pstate": "N/A",
         "gpu_clock_mhz": None,
         "gpu_mem_clock_mhz": None,
         "gpu_util_pct": None,
+        "gpu_mem_util_pct": None,
         "gpu_vram_used_mb": None,
         "gpu_vram_total_mb": None,
+        "gpu_fan_pct": None,
+        "gpu_pcie_gen": None,
+        "gpu_pcie_width": None,
         "cpu_total_pct": None,
         "cpu_perf_pct": None,
+        "cpu_clock_mhz": None,
+        "cpu_temp_c": None,
+        "ram_total_mb": None,
+        "ram_used_mb": None,
+        "ram_avail_mb": None,
+        "ram_used_pct": None,
+        "pagefile_total_mb": None,
+        "pagefile_used_mb": None,
+        "uptime_sec": None,
         "tbh_running": False,
         "tbh_pid": None,
         "tbh_ram_mb": None,
         "tbh_cpu_thread_pct": None,
+        "tbh_priority": None,
+        "tbh_affinity": None,
         "display_hz": None,
         "display_res": "N/A",
         "display_profile": None,
@@ -1293,14 +1396,46 @@ def read_telemetry(target_process_name: str = "TaskBarHero.exe") -> dict[str, An
         "power_plan_name": "N/A",
         "battery_pct": None,
         "battery_full_mwh": None,
+        "battery_design_mwh": None,
+        "battery_health_pct": None,
+        "battery_cycle_count": None,
         "battery_online": None,
+        "battery_charging": None,
+        "battery_discharging": None,
+        "battery_rate_w": None,
+        "battery_voltage_mv": None,
+        "battery_life_sec": None,
+        "battery_saver": False,
+        "disks": [],
     }
+
+    # 0. Ultra-fast Win32 metrics (zero subprocess overhead)
+    try:
+        mem = sysinfo.get_memory_status()
+        data["ram_total_mb"] = mem["total_mb"]
+        data["ram_used_mb"] = mem["used_mb"]
+        data["ram_avail_mb"] = mem["avail_mb"]
+        data["ram_used_pct"] = mem["used_pct"]
+        data["pagefile_total_mb"] = mem["pagefile_total_mb"]
+        data["pagefile_used_mb"] = mem["pagefile_used_mb"]
+        data["uptime_sec"] = sysinfo.get_system_uptime_seconds()
+        pwr = sysinfo.get_system_power_status()
+        if pwr["ac_online"] is not None:
+            data["battery_online"] = pwr["ac_online"]
+        if pwr["battery_pct"] is not None:
+            data["battery_pct"] = pwr["battery_pct"]
+        data["battery_charging"] = pwr["battery_charging"]
+        data["battery_life_sec"] = pwr["battery_life_sec"]
+        data["battery_saver"] = pwr["battery_saver"]
+        data["disks"] = sysinfo.get_logical_disks()
+    except Exception:
+        pass
 
     # 1. GPU telemetry (fast single nvidia-smi call)
     rc, out, _ = _run_cmd(
         [
             "nvidia-smi",
-            "--query-gpu=temperature.gpu,power.draw,pstate,clocks.current.graphics,clocks.current.memory,utilization.gpu,memory.used,memory.total",
+            "--query-gpu=temperature.gpu,power.draw,pstate,clocks.current.graphics,clocks.current.memory,utilization.gpu,memory.used,memory.total,name,driver_version,power.limit,utilization.memory,fan.speed,pcie.link.gen.current,pcie.link.width.current",
             "--format=csv,noheader,nounits",
         ],
         timeout=6,
@@ -1308,32 +1443,24 @@ def read_telemetry(target_process_name: str = "TaskBarHero.exe") -> dict[str, An
     if rc == 0 and out:
         parts = [p.strip() for p in out.splitlines()[0].split(",")]
         if len(parts) >= 8:
-            try:
-                data["gpu_temp_c"] = int(float(parts[0]))
-            except ValueError:
-                pass
-            try:
-                data["gpu_power_w"] = round(float(parts[1]), 1)
-            except ValueError:
-                pass
+            data["gpu_temp_c"] = _parse_nv_int(parts[0])
+            pw = _parse_nv_float(parts[1])
+            data["gpu_power_w"] = round(pw, 1) if pw is not None else None
             data["gpu_pstate"] = parts[2]
-            try:
-                data["gpu_clock_mhz"] = int(float(parts[3]))
-            except ValueError:
-                pass
-            try:
-                data["gpu_mem_clock_mhz"] = int(float(parts[4]))
-            except ValueError:
-                pass
-            try:
-                data["gpu_util_pct"] = int(float(parts[5]))
-            except ValueError:
-                pass
-            try:
-                data["gpu_vram_used_mb"] = int(float(parts[6]))
-                data["gpu_vram_total_mb"] = int(float(parts[7]))
-            except ValueError:
-                pass
+            data["gpu_clock_mhz"] = _parse_nv_int(parts[3])
+            data["gpu_mem_clock_mhz"] = _parse_nv_int(parts[4])
+            data["gpu_util_pct"] = _parse_nv_int(parts[5])
+            data["gpu_vram_used_mb"] = _parse_nv_int(parts[6])
+            data["gpu_vram_total_mb"] = _parse_nv_int(parts[7])
+        if len(parts) >= 15:
+            data["gpu_name"] = parts[8] or None
+            data["gpu_driver"] = parts[9] or None
+            pl = _parse_nv_float(parts[10])
+            data["gpu_power_limit_w"] = round(pl, 1) if pl is not None else None
+            data["gpu_mem_util_pct"] = _parse_nv_int(parts[11])
+            data["gpu_fan_pct"] = _parse_nv_int(parts[12])
+            data["gpu_pcie_gen"] = _parse_nv_int(parts[13])
+            data["gpu_pcie_width"] = _parse_nv_int(parts[14])
 
     # 2. Display mode & Power plan (pure Win32 + fast powercfg)
     dm = get_current_display_mode()
@@ -1343,7 +1470,7 @@ def read_telemetry(target_process_name: str = "TaskBarHero.exe") -> dict[str, An
     _, plan_name = get_active_power_scheme()
     data["power_plan_name"] = plan_name
 
-    # 3. Single batched PowerShell query for CPU%, TaskBarHero, Brightness & Battery
+    # 3. Single batched PowerShell query for CPU%, TaskBarHero, Brightness, Battery & Thermal
     stem = target_process_name.removesuffix(".exe")
     ps = f"""
 $res = @{{}}
@@ -1351,6 +1478,14 @@ $cpu = Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Fi
 if ($cpu) {{
   $res.cpu_total_pct = [math]::Round([double]$cpu.PercentProcessorUtility, 1)
   $res.cpu_perf_pct = [math]::Round([double]$cpu.PercentProcessorPerformance, 1)
+}}
+$cpui = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($cpui) {{
+  $res.cpu_clock_mhz = [int]$cpui.CurrentClockSpeed
+}}
+$tz = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($tz -and $tz.CurrentTemperature -gt 2800) {{
+  $res.cpu_temp_raw = [int]$tz.CurrentTemperature
 }}
 $p = Get-Process -Name '{stem}' -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($p) {{
@@ -1370,10 +1505,21 @@ $conns = Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorConnectionPara
 $res.display_techs = @($conns)
 $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($bat) {{ $res.battery_pct = [int]$bat.EstimatedChargeRemaining }}
+$bd = Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($bd) {{ $res.battery_design_mwh = [int]$bd.DesignedCapacity }}
 $bf = Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($bf) {{ $res.battery_full_mwh = [int]$bf.FullChargedCapacity }}
+$bc = Get-CimInstance -Namespace root/wmi -ClassName BatteryCycleCount -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($bc) {{ $res.battery_cycle_count = [int]$bc.CycleCount }}
 $bs = Get-CimInstance -Namespace root/wmi -ClassName BatteryStatus -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($bs) {{ $res.battery_online = [bool]$bs.PowerOnline }}
+if ($bs) {{
+  $res.battery_online = [bool]$bs.PowerOnline
+  $res.battery_charging = [bool]$bs.Charging
+  $res.battery_discharging = [bool]$bs.Discharging
+  $res.battery_charge_rate_mw = [int]$bs.ChargeRate
+  $res.battery_discharge_rate_mw = [int]$bs.DischargeRate
+  $res.battery_voltage_mv = [int]$bs.Voltage
+}}
 $res | ConvertTo-Json -Compress
 """
     rc, out, _ = _run_ps(ps, timeout=10)
@@ -1384,10 +1530,46 @@ $res | ConvertTo-Json -Compress
             if isinstance(raw_techs, int):
                 raw_techs = [raw_techs]
             techs = [int(t) for t in raw_techs if t is not None]
+
+            raw_temp = parsed.pop("cpu_temp_raw", None)
+            if raw_temp is not None:
+                c_val = round((float(raw_temp) - 2732.0) / 10.0, 1)
+                if 15.0 <= c_val <= 115.0:
+                    data["cpu_temp_c"] = c_val
+
+            chg_mw = parsed.pop("battery_charge_rate_mw", 0) or 0
+            dis_mw = parsed.pop("battery_discharge_rate_mw", 0) or 0
+            if chg_mw > 0:
+                data["battery_rate_w"] = round(chg_mw / 1000.0, 1)
+            elif dis_mw > 0:
+                data["battery_rate_w"] = round(dis_mw / 1000.0, 1)
+
             for k, v in parsed.items():
                 if k in data:
                     data[k] = v
             data["display_profile"] = parse_display_connections(techs, data["brightness_pct"] is not None)
+        except Exception:
+            pass
+
+    # Derive battery health % if design & full charged available
+    if data.get("battery_design_mwh") and data.get("battery_full_mwh"):
+        if int(data["battery_design_mwh"]) > 0:
+            hp = min(100.0, (int(data["battery_full_mwh"]) / int(data["battery_design_mwh"])) * 100.0)
+            data["battery_health_pct"] = round(hp, 1)
+
+    # Estimate CPU clock from base clock * perf % if CIM CurrentClockSpeed missing
+    if data["cpu_clock_mhz"] is None and data["cpu_perf_pct"] is not None:
+        base_mhz = sysinfo.get_cpu_registry_info().get("base_clock_mhz")
+        if base_mhz:
+            data["cpu_clock_mhz"] = int(round(base_mhz * (float(data["cpu_perf_pct"]) / 100.0)))
+
+    # Enrich running TaskBarHero process state via fast Win32 query
+    if data.get("tbh_running") and data.get("tbh_pid"):
+        try:
+            st = get_process_state(int(data["tbh_pid"]))
+            if st:
+                data["tbh_priority"] = sysinfo.format_priority_name(st.get("priority_class"))
+                data["tbh_affinity"] = sysinfo.format_affinity_summary(st.get("affinity_mask"), get_cpu_topology())
         except Exception:
             pass
 
@@ -1466,7 +1648,9 @@ class AFKOptimizerEngine:
                 "refresh_rate": False,
                 "brightness": False,
                 "external_standby": False,
+                "audio_mute": False,
             },
+            "audio_mute_snapshot": None,
         }
         # Persist snapshot immediately so even an interruption can restore cleanly
         _atomic_write_json(BACKUP_FILE, backup)
@@ -1566,6 +1750,31 @@ class AFKOptimizerEngine:
             if stopped:
                 backup["stopped_apps"].append(stopped)
                 emit(f"Đã tạm tắt app nền ngốn GPU: {stopped['label']}.")
+
+        # Layer 5c: Stop user-configured custom background apps (skip protected ones)
+        seen_keys = {str(e.get("key", "")).lower() for e in backup["stopped_apps"]}
+        for custom_app in cfg.custom_background_apps:
+            if is_protected_process_name(custom_app):
+                emit(f"Bỏ qua tiến trình được bảo vệ: {custom_app}.")
+                continue
+            stopped_c = stop_custom_background_app(custom_app)
+            if stopped_c and str(stopped_c.get("key", "")).lower() not in seen_keys:
+                seen_keys.add(str(stopped_c.get("key", "")).lower())
+                backup["stopped_apps"].append(stopped_c)
+                emit(f"Đã tạm tắt app nền tùy chỉnh: {stopped_c['label']}.")
+
+        # Layer 5d: Audio Mute (per-app TaskBarHero.exe or master system endpoint)
+        mute_mode = str(cfg.audio_mute_mode or "none").lower()
+        if mute_mode in ("app", "master"):
+            from . import audio
+
+            if mute_mode == "master":
+                ok_m, m_snap, msg_m = audio.mute_master_audio()
+            else:
+                ok_m, m_snap, msg_m = audio.mute_process_audio([p["pid"] for p in tbh_procs])
+            backup["audio_mute_snapshot"] = m_snap
+            backup["applied"]["audio_mute"] = ok_m
+            emit(msg_m)
 
         # Layer 6: Keep system awake (prevents accidental Modern Standby S0 sleep)
         if cfg.enable_keep_awake:
@@ -1679,6 +1888,13 @@ class AFKOptimizerEngine:
             else:
                 emit("Bỏ qua khôi phục độ sáng WMI vì hiện đang dùng màn hình rời.")
 
+        # 6b. Restore Audio Mute snapshot (exact pre-AFK mute state)
+        if applied.get("audio_mute") or backup.get("audio_mute_snapshot"):
+            from . import audio
+
+            _, msg_aud = audio.restore_audio_mute(backup.get("audio_mute_snapshot"))
+            emit(msg_aud)
+
         # 7. Restart stopped background apps (skip if shutting down immediately)
         if restart_stopped_apps:
             for entry in backup.get("stopped_apps", []):
@@ -1749,8 +1965,50 @@ class AFKOptimizerEngine:
         emit(msg)
         return ok, logs
 
+    def execute_emergency_protection(
+        self,
+        reason: str,
+        do_shutdown: bool = False,
+        log_cb: Optional[Callable[[str], None]] = None,
+    ) -> tuple[bool, list[str]]:
+        """
+        Emergency protection sequence (thermal critical or AC loss low battery):
+        Stop Macro -> Restore System -> Gracefully close TaskBarHero -> Optional Safe Shutdown.
+        """
+        logs: list[str] = []
+
+        def emit(msg: str) -> None:
+            formatted = append_log(msg)
+            logs.append(formatted)
+            if log_cb:
+                log_cb(formatted)
+
+        emit(f"=== KÍCH HOẠT BẢO VỆ KHẨN CẤP: {reason} ===")
+
+        if self.config.enable_stop_macro_on_restore and self.config.macro_exe_path.strip():
+            _, m_msg = stop_macro_process(self.config.macro_exe_path)
+            emit(m_msg)
+
+        if self.is_afk_active():
+            _, rlogs = self.disable_afk(log_cb=log_cb, restart_stopped_apps=False)
+            logs.extend(rlogs)
+        else:
+            set_keep_awake(False)
+
+        _, c_msg = graceful_close_process(self.config.target_process_name, wait_seconds=10)
+        emit(c_msg)
+        time.sleep(2)
+
+        if do_shutdown:
+            ok, s_msg = initiate_safe_shutdown(delay_seconds=self.config.timer_shutdown_delay_sec)
+            emit(s_msg)
+            return ok, logs
+
+        emit("=== HOÀN TẤT BẢO VỆ KHẨN CẤP (ĐÃ KHÔI PHỤC & ĐÓNG NHẸ GAME) ===")
+        return True, logs
+
     def reapply_process_if_active(self, log_cb: Optional[Callable[[str], None]] = None) -> None:
-        """If TaskBarHero.exe is launched or restarted while AFK Mode is active, optimize it too."""
+        """If TaskBarHero.exe is launched or restarted while AFK Mode is active, optimize & mute it too."""
         if not self.is_afk_active() or not self.config.enable_process_optimize:
             return
         backup = self.load_backup() or {}
@@ -1782,6 +2040,20 @@ class AFKOptimizerEngine:
             )
             if ok:
                 line = append_log(f"Phát hiện {self.config.target_process_name} mới chạy -> đã tối ưu (E-Cores {chosen}): {msg}")
+                if log_cb:
+                    log_cb(line)
+
+        if str(self.config.audio_mute_mode or "none").lower() == "app":
+            from . import audio
+
+            ok_m, m_snap, msg_m = audio.mute_process_audio([p["pid"] for p in new_procs])
+            if ok_m and m_snap:
+                existing = backup.get("audio_mute_snapshot") or {"mode": "app", "prev_sessions": {}}
+                if existing.get("mode") == "app":
+                    existing.setdefault("prev_sessions", {}).update(m_snap.get("prev_sessions") or {})
+                    backup["audio_mute_snapshot"] = existing
+                    backup.setdefault("applied", {})["audio_mute"] = True
+                line = append_log(msg_m)
                 if log_cb:
                     log_cb(line)
         _atomic_write_json(BACKUP_FILE, backup)

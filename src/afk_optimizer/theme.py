@@ -220,6 +220,16 @@ ICONS: dict[str, str] = {
     "chevron_up": "\uE70E",
     "battery": "\uE83F",
     "bolt": "\uE945",
+    "system": "\uE9D2",
+    "memory": "\uE964",
+    "disk": "\uEDA2",
+    "network": "\uE968",
+    "audio": "\uE767",
+    "mute": "\uE74F",
+    "preset": "\uE9E9",
+    "history": "\uE81C",
+    "add": "\uE710",
+    "tray": "\uE921",
 }
 
 

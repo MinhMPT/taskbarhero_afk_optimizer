@@ -47,7 +47,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Số giây chờ trước khi Windows tắt máy (mặc định: 30)",
     )
 
-    sub.add_parser("status", help="Xem trạng thái hiện tại và thông số phần cứng")
+    p_status = sub.add_parser("status", help="Xem trạng thái hiện tại và thông số phần cứng")
+    p_status.add_argument("--full", action="store_true", help="Kèm đầy đủ thông số cấu hình phần cứng tĩnh")
 
     args = parser.parse_args(argv)
     cfg = OptimizerConfig.load()
@@ -59,6 +60,14 @@ def main(argv: list[str] | None = None) -> int:
             "is_admin": is_admin(),
             "telemetry": read_telemetry(cfg.target_process_name),
         }
+        if getattr(args, "full", False):
+            from .core import get_cpu_topology
+            from .sysinfo import read_static_hardware_info
+
+            payload["hardware"] = read_static_hardware_info(
+                topo=get_cpu_topology(),
+                display_profile=payload["telemetry"].get("display_profile"),
+            )
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
 

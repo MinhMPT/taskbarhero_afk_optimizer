@@ -33,6 +33,21 @@ class CliTests(unittest.TestCase):
             self.assertTrue(payload["is_admin"])
             self.assertEqual(payload["telemetry"]["gpu_temp_c"], 42)
 
+    def test_status_full_includes_hardware(self) -> None:
+        fake_telem = {"gpu_temp_c": 42, "display_profile": {"label": "Màn hình laptop"}}
+        fake_hw = {"system": {"hostname": "TEST-PC"}}
+        with mock.patch.object(cli.OptimizerConfig, "load", return_value=core.OptimizerConfig()), \
+             mock.patch.object(cli.AFKOptimizerEngine, "is_afk_active", return_value=False), \
+             mock.patch.object(cli, "is_admin", return_value=False), \
+             mock.patch.object(cli, "read_telemetry", return_value=fake_telem), \
+             mock.patch("afk_optimizer.sysinfo.read_static_hardware_info", return_value=fake_hw):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(["status", "--full"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["hardware"]["system"]["hostname"], "TEST-PC")
+
     def test_on_command_no_elevate(self) -> None:
         with mock.patch.object(cli.OptimizerConfig, "load", return_value=core.OptimizerConfig()), \
              mock.patch.object(cli, "is_admin", return_value=False), \

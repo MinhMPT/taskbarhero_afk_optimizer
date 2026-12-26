@@ -229,6 +229,75 @@ class DesktopGuiTests(unittest.TestCase):
                 gui.stop_event.set()
                 root.destroy()
 
+    def test_system_page_sparklines_presets_custom_apps_and_theme_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            telem = self._sample_telemetry(external=True, temp_c=46)
+            telem["ram_used_mb"] = 12000
+            telem["ram_total_mb"] = 32000
+            telem["ram_used_pct"] = 37.5
+            telem["uptime_sec"] = 3600
+
+            with mock.patch.object(core, "CONFIG_FILE", td_path / "config.json"), \
+                 mock.patch.object(core, "BACKUP_FILE", td_path / "state_backup.json"), \
+                 mock.patch.object(core, "LOG_FILE", td_path / "test.log"), \
+                 mock.patch.object(ui, "read_telemetry", return_value=telem), \
+                 mock.patch.object(ui, "read_static_hardware_info", return_value={"system": {"hostname": "DEMO-PC"}, "cpu": {"name": "Demo CPU"}}):
+                root = tk.Tk()
+                root.withdraw()
+                gui = ui.AFKOptimizerApp(root, enable_tray=False)
+
+                gui._switch_page("system", animate=False)
+                self.assertEqual(gui.current_page, "system")
+                gui._update_telemetry_ui(telem)
+                self.assertEqual(len(gui._spark_history["gpu_temp"]), 1)
+                self.assertEqual(len(gui._spark_history["ram_pct"]), 1)
+
+                gui._copy_hardware_report()
+
+                # Presets apply & update config cleanly
+                gui._on_preset_selected("night")
+                self.assertEqual(gui.config.cpu_max_state_percent, 45)
+                self.assertEqual(gui.config.audio_mute_mode, "app")
+                self.assertEqual(gui.var_preset.get(), "night")
+
+                # Custom app persistence & removal
+                gui._custom_apps.append("C:\\Apps\\Spotify.exe")
+                gui._save_config()
+                gui._refresh_custom_apps_ui()
+                self.assertIn("C:\\Apps\\Spotify.exe", core.OptimizerConfig.load().custom_background_apps)
+                gui._remove_custom_app("C:\\Apps\\Spotify.exe")
+                self.assertEqual(core.OptimizerConfig.load().custom_background_apps, [])
+
+                # Theme switch preserves system page + sparkline history
+                gui._apply_theme("light")
+                self.assertEqual(gui.current_page, "system")
+                self.assertEqual(len(gui._spark_history["gpu_temp"]), 1)
+                self.assertEqual(len(gui.spark_charts["gpu_temp"]._values), 1)
+
+                # Resize only updates active page geometry; hidden pages sync lazily on switch
+                class _FakeEvt:
+                    def __init__(self, w: int, h: int) -> None:
+                        self.width = w
+                        self.height = h
+
+                gui._on_pages_host_configure(_FakeEvt(960, 740))
+                self.assertEqual(gui._page_sizes["system"], (960, 740))
+                self.assertNotEqual(gui._page_sizes["settings"], (960, 740))
+                self.assertNotEqual(gui._page_sizes["log"], (960, 740))
+                gui._switch_page("settings", animate=False)
+                self.assertEqual(gui._page_sizes["settings"], (960, 740))
+
+                # Trailing debounce flush updates active page immediately and cancels cleanly
+                gui._stage_size = (1024, 780)
+                gui._flush_stage_resize()
+                self.assertEqual(gui._page_sizes["settings"], (1024, 780))
+                gui._cancel_stage_resize()
+                self.assertIsNone(gui._resize_after_id)
+
+                gui.stop_event.set()
+                root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
