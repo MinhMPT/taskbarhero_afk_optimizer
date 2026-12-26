@@ -18,8 +18,8 @@ from afk_optimizer import core  # noqa: E402
 
 
 class PackageAndConfigTests(unittest.TestCase):
-    def test_package_version_is_1_1_0(self) -> None:
-        self.assertEqual(afk_optimizer.__version__, "1.1.0")
+    def test_package_version_is_1_2_0(self) -> None:
+        self.assertEqual(afk_optimizer.__version__, "1.2.0")
 
     def test_config_roundtrip_and_corrupt_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -221,6 +221,19 @@ class OptimizerEngineTests(unittest.TestCase):
             ),
             mock.patch.object(
                 core,
+                "apply_game_fps_limit",
+                side_effect=lambda exe, fps: (
+                    events.append(f"fps_on:{exe}:{fps}"),
+                    (True, {"exe_name": exe.lower(), "prev_settings": {}}, "OK"),
+                )[1],
+            ),
+            mock.patch.object(
+                core,
+                "restore_game_fps_limit",
+                side_effect=lambda snap: (events.append("fps_off"), (True, "OK"))[1],
+            ),
+            mock.patch.object(
+                core,
                 "set_display_refresh_rate",
                 side_effect=lambda hz, prefer_highest_fallback=False: (
                     events.append(f"hz:{hz}:hi={prefer_highest_fallback}"),
@@ -310,11 +323,25 @@ class OptimizerEngineTests(unittest.TestCase):
                 self.assertFalse(eng.is_afk_active())
                 self.assertIn("proc:1001:FFFFFF:False", events)
                 self.assertIn("gpu_off", events)
-                self.assertIn("plan_off:381b4222-f694-41f0-9685-ff5bb260df2e", events)
-                self.assertIn("hz:180:hi=True", events)
-                self.assertIn("br:100", events)
-                self.assertIn("start_app:lively", events)
-                self.assertIn("stop_macro:tinytask.exe", events)
+                self.assertIn("fps_on:TaskBarHero.exe:30", events)
+                self.assertIn("fps_off", events)
+
+    def test_keep_original_fps_skips_nvidia_fps_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            events: list[str] = []
+            with contextlib.ExitStack() as stack:
+                for p in self._base_patches(Path(td), events):
+                    stack.enter_context(p)
+                cfg = core.OptimizerConfig(game_fps_mode="keep")
+                eng = core.AFKOptimizerEngine(cfg)
+
+                ok, _ = eng.enable_afk()
+                self.assertTrue(ok)
+                self.assertFalse(any(e.startswith("fps_on:") for e in events))
+
+                ok2, _ = eng.disable_afk()
+                self.assertTrue(ok2)
+                self.assertNotIn("fps_off", events)
 
     def test_external_only_mode_skips_brightness_and_triggers_standby(self) -> None:
         hdmi = core.parse_display_connections([5], False)

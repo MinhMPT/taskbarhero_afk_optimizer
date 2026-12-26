@@ -4,7 +4,7 @@
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows)
 ![Python](https://img.shields.io/badge/Python-3.10%2B%20(Zero%20Dependencies)-3776AB?style=flat-square&logo=python)
-![Version](https://img.shields.io/badge/Version-1.1.0-63B587?style=flat-square)
+![Version](https://img.shields.io/badge/Version-1.2.0-63B587?style=flat-square)
 ![Architecture](https://img.shields.io/badge/Layout-src%2F%20Package-5B9BD5?style=flat-square)
 
 ---
@@ -37,7 +37,7 @@ Although **TBH: Task Bar Hero** is a compact pixel idle RPG sitting on your Wind
 * The discrete NVIDIA GPU to remain stuck in mid-level performance states (**P4**), drawing 15–25 W unnecessarily.
 * Background GPU apps such as live wallpapers (**Lively Wallpaper**) to keep rendering video frames even with the laptop lid closed.
 
-**Taskbar Hero AFK Optimizer** automates every hardware-saving layer inside a calm, two-pane WinUI-inspired neutral-gray desktop interface, with full snapshot backup and exact one-click restoration.
+**Taskbar Hero AFK Optimizer** automates every hardware-saving layer inside a modern **Windows 11 Settings / Microsoft PowerToys (WinUI 3 Fluent)** desktop interface — featuring Dark & Light Mica themes, 60 FPS animated controls and page transitions, live settings search, a custom app icon, full snapshot backup, and exact one-click restoration.
 
 ---
 
@@ -123,17 +123,22 @@ python -m unittest discover -s tests -v
 taskbarhero_afk_optimizer/
 ├── src/
 │   └── afk_optimizer/
-│       ├── __init__.py          # Package version (1.1.0)
+│       ├── __init__.py          # Package version (1.2.0)
 │       ├── __main__.py          # Entry point for `python -m afk_optimizer`
 │       ├── entry.py             # Entry point for PyInstaller standalone build
 │       ├── core.py              # Hardware optimizer, telemetry & atomic restore engine
-│       ├── ui.py                # Two-pane neutral-gray WinUI desktop interface
-│       ├── widgets.py           # RoundedButton, ToggleSwitch & ThermalHorizonBar
-│       └── cli.py               # Unified CLI (`on`, `off`, `status`)
+│       ├── theme.py             # WinUI 3 Dark/Light palettes, fonts, DWM & app icon helpers
+│       ├── animator.py          # Unified 60 FPS animation engine & easing curves
+│       ├── ui.py                # Windows 11 Settings / PowerToys Fluent desktop interface
+│       ├── widgets.py           # Animated Fluent controls (NavRail, Expander, Slider, Toggle, etc.)
+│       ├── cli.py               # Unified CLI (`on`, `off`, `status`)
+│       └── assets/
+│           └── app_icon.ico     # Multi-resolution Windows app icon (16–256 px)
 ├── scripts/
 │   ├── afk_on.bat               # 1-click Admin shortcut: enable AFK mode
 │   ├── afk_off.bat              # 1-click Admin shortcut: restore original state
-│   └── build.bat                # 1-click PyInstaller build script -> build/
+│   ├── build.bat                # 1-click PyInstaller build script -> build/
+│   └── generate_icon.py         # Generates src/afk_optimizer/assets/app_icon.ico
 ├── tests/
 │   ├── test_core.py             # Core engine, display profiles & shutdown order tests
 │   ├── test_cli.py              # CLI commands & elevation tests

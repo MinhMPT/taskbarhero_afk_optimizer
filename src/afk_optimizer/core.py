@@ -254,10 +254,12 @@ class OptimizerConfig:
     ecore_count: int = 4             # Number of E-cores assigned (2 - 8)
     enable_ecoqos: bool = True
 
-    # Layer 3: GPU Clock Limit (NVIDIA GPU)
+    # Layer 3: GPU Clock Limit & Game FPS Cap (NVIDIA GPU)
     enable_gpu_clock_lock: bool = True
     gpu_min_clock_mhz: int = 180
     gpu_max_clock_mhz: int = 480     # 300 - 900 MHz
+    game_fps_mode: str = "cap_30"    # "cap_30" (limit to 30 FPS) or "keep" (keep original FPS)
+    target_game_fps: int = 30
 
     # Layer 4: Display (Refresh Rate + Brightness ONLY; NEVER touches AC display timeout!)
     display_profile_mode: str = "auto"   # "auto", "laptop", or "external"
@@ -287,6 +289,9 @@ class OptimizerConfig:
     timer_shutdown_delay_sec: int = 30
     enable_stop_macro_on_restore: bool = True
     macro_exe_path: str = ""            # Path or executable name, e.g. tinytask.exe
+
+    # UI Preferences
+    ui_theme: str = "dark"              # "dark" or "light"
 
     def save(self, path: Optional[Path] = None) -> None:
         _atomic_write_json(path or CONFIG_FILE, asdict(self))
@@ -854,6 +859,251 @@ def reset_gpu_clocks() -> tuple[bool, str]:
 
 
 # ---------------------------------------------------------------------------
+# Per-Application FPS Limit via NVIDIA Driver Settings (nvapi64.dll DRS)
+# ---------------------------------------------------------------------------
+
+NVAPI_UNICODE_STRING_MAX = 2048
+NVDRS_SETTING_ID_FRL_FPS = 0x10835002
+NVDRS_SETTING_ID_FRL_BG_FPS = 0x10835004
+NVDRS_DWORD_TYPE = 0
+
+
+class _NVDRS_PROFILE_V1(ctypes.Structure):
+    _fields_ = [
+        ("version", wintypes.DWORD),
+        ("profileName", wintypes.WCHAR * NVAPI_UNICODE_STRING_MAX),
+        ("gpuSupport", wintypes.DWORD),
+        ("isPredefined", wintypes.DWORD),
+        ("numOfApps", wintypes.DWORD),
+        ("numOfSettings", wintypes.DWORD),
+    ]
+
+
+class _NVDRS_APPLICATION_V1(ctypes.Structure):
+    _fields_ = [
+        ("version", wintypes.DWORD),
+        ("isPredefined", wintypes.DWORD),
+        ("appName", wintypes.WCHAR * NVAPI_UNICODE_STRING_MAX),
+        ("userFriendlyName", wintypes.WCHAR * NVAPI_UNICODE_STRING_MAX),
+        ("launcher", wintypes.WCHAR * NVAPI_UNICODE_STRING_MAX),
+    ]
+
+
+class _NVDRS_SETTING_UNION(ctypes.Union):
+    _fields_ = [
+        ("u32Value", wintypes.DWORD),
+        ("wszValue", wintypes.WCHAR * NVAPI_UNICODE_STRING_MAX),
+    ]
+
+
+class _NVDRS_SETTING_V1(ctypes.Structure):
+    _fields_ = [
+        ("version", wintypes.DWORD),
+        ("settingName", wintypes.WCHAR * NVAPI_UNICODE_STRING_MAX),
+        ("settingId", wintypes.DWORD),
+        ("settingType", ctypes.c_int),
+        ("settingLocation", ctypes.c_int),
+        ("isCurrentPredefined", wintypes.DWORD),
+        ("isPredefinedValid", wintypes.DWORD),
+        ("predefinedValue", _NVDRS_SETTING_UNION),
+        ("currentValue", _NVDRS_SETTING_UNION),
+    ]
+
+
+def _nv_ver(struct_cls: type[ctypes.Structure], ver: int = 1) -> int:
+    return ctypes.sizeof(struct_cls) | (ver << 16)
+
+
+class _NvDrsClient:
+    """Minimal safe wrapper around nvapi64.dll Driver Settings (DRS) API."""
+
+    def __init__(self) -> None:
+        self._dll = ctypes.WinDLL("nvapi64.dll")
+        self._qi = self._dll.nvapi_QueryInterface
+        self._qi.argtypes = [ctypes.c_uint32]
+        self._qi.restype = ctypes.c_void_p
+
+        init_fn = self._fn(0x0150E828, ctypes.c_int)
+        if init_fn() != 0:
+            raise OSError("NvAPI_Initialize thất bại.")
+
+        self.create_session = self._fn(0x0694D52E, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+        self.destroy_session = self._fn(0xDAD9CFF8, ctypes.c_int, ctypes.c_void_p)
+        self.load_settings = self._fn(0x375DBD6B, ctypes.c_int, ctypes.c_void_p)
+        self.save_settings = self._fn(0xFCBC7E14, ctypes.c_int, ctypes.c_void_p)
+        self.find_profile_by_name = self._fn(
+            0x7E4A9A0B, ctypes.c_int, ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)
+        )
+        self.find_app_by_name = self._fn(
+            0xEEE566B2,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.LPCWSTR,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(_NVDRS_APPLICATION_V1),
+        )
+        self.create_profile = self._fn(
+            0xCC176068,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.POINTER(_NVDRS_PROFILE_V1),
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        self.create_app = self._fn(
+            0x4347A9DE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_NVDRS_APPLICATION_V1),
+        )
+        self.get_setting = self._fn(
+            0x73BF8338,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_NVDRS_SETTING_V1),
+        )
+        self.set_setting = self._fn(
+            0x577DD202,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_NVDRS_SETTING_V1),
+        )
+        self.delete_setting = self._fn(
+            0xE4A26362, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD
+        )
+
+    def _fn(self, fid: int, restype: Any, *argtypes: Any) -> Any:
+        addr = self._qi(fid)
+        if not addr:
+            raise OSError(f"Không tìm thấy NvAPI function 0x{fid:08X}.")
+        return ctypes.CFUNCTYPE(restype, *argtypes)(addr)
+
+
+def apply_game_fps_limit(exe_name: str, target_fps: int) -> tuple[bool, Optional[dict[str, Any]], str]:
+    """
+    Cap per-application Max Frame Rate & Background Max Frame Rate for exe_name
+    via NVIDIA DRS. Returns (ok, snapshot_for_restore, status_message).
+    """
+    target_fps = max(15, min(240, int(target_fps)))
+    exe_lower = exe_name.strip().lower()
+    profile_name = "TaskBarHero"
+
+    try:
+        drs = _NvDrsClient()
+    except Exception as exc:
+        return False, None, f"Không khả dụng NVIDIA DRS để giới hạn FPS ({exc})."
+
+    sess = ctypes.c_void_p()
+    if drs.create_session(ctypes.byref(sess)) != 0:
+        return False, None, "Không tạo được phiên NVIDIA DRS."
+
+    try:
+        if drs.load_settings(sess) != 0:
+            return False, None, "Không đọc được cấu hình NVIDIA DRS."
+
+        h_prof = ctypes.c_void_p()
+        app_info = _NVDRS_APPLICATION_V1()
+        app_info.version = _nv_ver(_NVDRS_APPLICATION_V1, 1)
+
+        rc_find = drs.find_app_by_name(sess, exe_lower, ctypes.byref(h_prof), ctypes.byref(app_info))
+        if rc_find != 0:
+            rc_p = drs.find_profile_by_name(sess, profile_name, ctypes.byref(h_prof))
+            if rc_p != 0:
+                new_prof = _NVDRS_PROFILE_V1()
+                new_prof.version = _nv_ver(_NVDRS_PROFILE_V1, 1)
+                new_prof.profileName = profile_name
+                if drs.create_profile(sess, ctypes.byref(new_prof), ctypes.byref(h_prof)) != 0:
+                    return False, None, "Không tạo được NVIDIA profile cho TaskBarHero."
+
+            new_app = _NVDRS_APPLICATION_V1()
+            new_app.version = _nv_ver(_NVDRS_APPLICATION_V1, 1)
+            new_app.appName = exe_lower
+            new_app.userFriendlyName = exe_name
+            rc_add = drs.create_app(sess, h_prof, ctypes.byref(new_app))
+            if rc_add not in (0, -163):  # -163 = already exists
+                return False, None, f"Không gắn được {exe_name} vào NVIDIA profile (mã {rc_add})."
+
+        # Snapshot original FRL_FPS and FRL_BACKGROUND_FPS before modifying
+        snapshot: dict[str, Any] = {"exe_name": exe_lower, "prev_settings": {}}
+        for sid in (NVDRS_SETTING_ID_FRL_FPS, NVDRS_SETTING_ID_FRL_BG_FPS):
+            cur = _NVDRS_SETTING_V1()
+            cur.version = _nv_ver(_NVDRS_SETTING_V1, 1)
+            if drs.get_setting(sess, h_prof, sid, ctypes.byref(cur)) == 0 and cur.isCurrentPredefined == 0:
+                snapshot["prev_settings"][str(sid)] = int(cur.currentValue.u32Value)
+            else:
+                snapshot["prev_settings"][str(sid)] = None
+
+        # Apply target FPS to both foreground and background limits
+        for sid in (NVDRS_SETTING_ID_FRL_FPS, NVDRS_SETTING_ID_FRL_BG_FPS):
+            setting = _NVDRS_SETTING_V1()
+            setting.version = _nv_ver(_NVDRS_SETTING_V1, 1)
+            setting.settingId = sid
+            setting.settingType = NVDRS_DWORD_TYPE
+            setting.currentValue.u32Value = target_fps
+            rc_set = drs.set_setting(sess, h_prof, ctypes.byref(setting))
+            if rc_set != 0:
+                return False, None, f"Không đặt được giới hạn {target_fps} FPS (mã {rc_set})."
+
+        rc_save = drs.save_settings(sess)
+        if rc_save != 0:
+            return False, None, f"Không lưu được NVIDIA DRS (mã {rc_save})."
+
+        return True, snapshot, f"Đã giới hạn {exe_name} tối đa {target_fps} FPS (NVIDIA Profile)."
+    finally:
+        drs.destroy_session(sess)
+
+
+def restore_game_fps_limit(snapshot: Optional[dict[str, Any]]) -> tuple[bool, str]:
+    """Restore TaskBarHero.exe FPS limit to its exact pre-AFK NVIDIA DRS state."""
+    if not snapshot:
+        return True, "Không có thay đổi giới hạn FPS cần khôi phục."
+
+    exe_lower = str(snapshot.get("exe_name") or "taskbarhero.exe")
+    prev_settings = snapshot.get("prev_settings") or {}
+
+    try:
+        drs = _NvDrsClient()
+    except Exception as exc:
+        return False, f"Không mở được NVIDIA DRS để khôi phục FPS ({exc})."
+
+    sess = ctypes.c_void_p()
+    if drs.create_session(ctypes.byref(sess)) != 0:
+        return False, "Không tạo được phiên NVIDIA DRS để khôi phục FPS."
+
+    try:
+        if drs.load_settings(sess) != 0:
+            return False, "Không đọc được NVIDIA DRS để khôi phục FPS."
+
+        h_prof = ctypes.c_void_p()
+        app_info = _NVDRS_APPLICATION_V1()
+        app_info.version = _nv_ver(_NVDRS_APPLICATION_V1, 1)
+        if drs.find_app_by_name(sess, exe_lower, ctypes.byref(h_prof), ctypes.byref(app_info)) != 0:
+            return True, "Không tìm thấy NVIDIA profile của game (đã ở mặc định)."
+
+        for sid_str, prev_val in prev_settings.items():
+            sid = int(sid_str)
+            if prev_val is None:
+                drs.delete_setting(sess, h_prof, sid)
+            else:
+                setting = _NVDRS_SETTING_V1()
+                setting.version = _nv_ver(_NVDRS_SETTING_V1, 1)
+                setting.settingId = sid
+                setting.settingType = NVDRS_DWORD_TYPE
+                setting.currentValue.u32Value = int(prev_val)
+                drs.set_setting(sess, h_prof, ctypes.byref(setting))
+
+        rc_save = drs.save_settings(sess)
+        if rc_save != 0:
+            return False, f"Không lưu được khôi phục FPS NVIDIA DRS (mã {rc_save})."
+        return True, "Đã khôi phục giới hạn FPS của TaskBarHero về trạng thái gốc."
+    finally:
+        drs.destroy_session(sess)
+
+
+# ---------------------------------------------------------------------------
 # Background GPU Apps Layer
 # ---------------------------------------------------------------------------
 
@@ -1205,12 +1455,14 @@ class AFKOptimizerEngine:
             "original_brightness": orig_brightness,
             "taskbarhero_original": tbh_snapshots,
             "gpu_clocks_locked": False,
+            "game_fps_snapshot": None,
             "stopped_apps": [],
             "keep_awake_set": False,
             "applied": {
                 "power_plan": False,
                 "process": False,
                 "gpu_clocks": False,
+                "game_fps": False,
                 "refresh_rate": False,
                 "brightness": False,
                 "external_standby": False,
@@ -1267,6 +1519,15 @@ class AFKOptimizerEngine:
             emit(msg)
         else:
             emit("Bỏ qua khóa xung GPU.")
+
+        # Layer 3b: Per-app Game FPS Cap (30 FPS vs Keep Original)
+        if cfg.game_fps_mode == "cap_30":
+            ok_fps, fps_snap, msg_fps = apply_game_fps_limit(cfg.target_process_name, cfg.target_game_fps)
+            backup["game_fps_snapshot"] = fps_snap
+            backup["applied"]["game_fps"] = ok_fps
+            emit(msg_fps)
+        else:
+            emit("Giữ nguyên FPS gốc của TaskBarHero (theo cài đặt).")
 
         # Layer 4: Refresh Rate & Brightness (adapts cleanly to Laptop vs External Monitor!)
         if cfg.enable_refresh_rate_drop and orig_display:
@@ -1357,10 +1618,14 @@ class AFKOptimizerEngine:
             set_keep_awake(False)
             emit("Đã tắt cờ chống Sleep (ES_CONTINUOUS).")
 
-        # 2. Unlock GPU clocks first
+        # 2. Unlock GPU clocks & restore Game FPS limit
         if backup.get("gpu_clocks_locked") or applied.get("gpu_clocks"):
             _, msg = reset_gpu_clocks()
             emit(msg)
+
+        if applied.get("game_fps") or backup.get("game_fps_snapshot"):
+            _, msg_fps = restore_game_fps_limit(backup.get("game_fps_snapshot"))
+            emit(msg_fps)
 
         # 3. Restore original Power Plan
         orig_guid = backup.get("original_power_scheme_guid")

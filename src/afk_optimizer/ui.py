@@ -1,9 +1,13 @@
 """
-Taskbar Hero AFK Optimizer — Main Desktop Interface.
+Taskbar Hero AFK Optimizer — Main Desktop Interface (WinUI 3 Fluent Redesign).
 
-Asymmetric two-pane WinUI 3 neutral-gray layout grounded in quiet hardware
-protection: a flush pewter navigation & telemetry rail on the left paired with
-a spacious anodized-gray control stage on the right.
+Authentic Windows 11 Settings / Microsoft PowerToys experience built purely on
+tkinter + Win32 ctypes (zero third-party runtime dependencies), featuring:
+  - Seamless Mica-style Dark & Light themes with native Windows 11 DWM chrome
+  - Sliding accent NavigationView rail & real-time settings search
+  - SettingsCard / SettingsExpander hierarchy with rotating chevrons
+  - Unified 60 FPS animation engine (page transitions, switches, sliders,
+    segmented controls, thermal horizon bar, momentum scroll, and toast alerts)
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 from typing import Any, Optional
 
+from .animator import AnimationEngine, ease_out_cubic, lerp
 from .core import (
     AFKOptimizerEngine,
     OptimizerConfig,
@@ -32,31 +37,39 @@ from .core import (
     set_keep_awake,
     stop_macro_process,
 )
+from .theme import (
+    DARK_THEME,
+    FontSet,
+    ICONS,
+    ThemePalette,
+    apply_win11_window_style,
+    apply_window_icon,
+    get_theme,
+    resolve_fonts,
+    set_windows_app_id,
+)
 from .widgets import (
-    ACCENT_AMBER,
-    ACCENT_AMBER_HOVER,
-    ACCENT_BLUE,
-    ACCENT_BLUE_HOVER,
-    ACCENT_CORAL,
-    ACCENT_CORAL_HOVER,
-    ACCENT_SAGE,
-    CONTROL_BG,
-    CONTROL_HOVER,
-    HAIRLINE,
-    INK_MUTED,
-    INK_ON_ACCENT,
-    INK_PRIMARY,
-    INK_SECONDARY,
-    INPUT_BG,
-    RAIL_BG,
-    STAGE_BG,
+    AppEmblem,
+    FluentCard,
+    FluentEntry,
+    FluentInfoBar,
+    FluentNavigationRail,
+    FluentNumberBox,
+    FluentSearchBox,
+    FluentSlider,
     RoundedButton,
+    SegmentedControl,
+    SettingsCard,
+    SettingsExpander,
+    SmoothScrollFrame,
+    StatusPulseDot,
     ThermalHorizonBar,
+    ToastBanner,
     ToggleSwitch,
 )
 
 
-# Enable crisp HiDPI rendering on Windows 10/11
+# Enable crisp HiDPI rendering and explicit Taskbar AppUserModelID on Windows 10/11
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(1)
 except Exception:
@@ -64,35 +77,28 @@ except Exception:
         ctypes.windll.user32.SetProcessDPIAware()
     except Exception:
         pass
-
-
-def _apply_win11_titlebar(root: tk.Tk) -> None:
-    """Blend native Windows 11 titlebar cleanly into the neutral-gray backdrop."""
-    try:
-        root.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
-        dwmapi = ctypes.windll.dwmapi
-        dark = ctypes.c_int(1)
-        dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
-        # DWMWA_CAPTION_COLOR = 35 (COLORREF 0x00BBGGRR for #232528)
-        caption = ctypes.c_int(0x00282523)
-        dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption), ctypes.sizeof(caption))
-        text = ctypes.c_int(0x00F5F2F0)
-        dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(text), ctypes.sizeof(text))
-    except Exception:
-        pass
+set_windows_app_id()
 
 
 class AFKOptimizerApp:
+    """Windows 11 Settings / PowerToys style desktop app for Taskbar Hero AFK Optimizer."""
+
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Taskbar Hero AFK Optimizer")
-        self.root.geometry("980x765")
-        self.root.minsize(880, 710)
-        self.root.configure(bg=STAGE_BG)
-        _apply_win11_titlebar(self.root)
+        apply_window_icon(self.root)
+        self.root.geometry("1060x820")
+        self.root.minsize(920, 720)
 
         self.config = OptimizerConfig.load()
+        self.theme: ThemePalette = get_theme(self.config.ui_theme)
+        self.fonts: FontSet = resolve_fonts(self.root)
+        self.animator = AnimationEngine(self.root)
+        setattr(self.root, "_afk_animator", self.animator)
+
+        self.root.configure(bg=self.theme.bg_mica)
+        apply_win11_window_style(self.root, self.theme)
+
         self.engine = AFKOptimizerEngine(self.config)
         self.admin_mode = is_admin()
         self.busy = False
@@ -104,6 +110,14 @@ class AFKOptimizerApp:
         self.timer_target_dt: Optional[datetime] = None
         self.timer_triggered = False
         self.shutdown_pending = False
+
+        # Runtime caches (preserved across theme switches)
+        self._last_telemetry: dict[str, Any] = {}
+        self._last_event_text: str = ""
+        self._raw_log_text: str = ""
+        self._log_file_sig: tuple[int, int] = (-1, -1)
+        self._log_query: str = ""
+        self._settings_query: str = ""
 
         self.topo = get_cpu_topology()
         self.max_ecores = max(1, len(self.topo["e_cores"]))
@@ -118,6 +132,7 @@ class AFKOptimizerApp:
 
         self.var_gpu_lock = tk.BooleanVar(value=self.config.enable_gpu_clock_lock)
         self.var_gpu_max_mhz = tk.IntVar(value=self.config.gpu_max_clock_mhz)
+        self.var_game_fps_mode = tk.StringVar(value=self.config.game_fps_mode)
 
         self.var_display_mode = tk.StringVar(value=self.config.display_profile_mode)
         self.var_refresh_drop = tk.BooleanVar(value=self.config.enable_refresh_rate_drop)
@@ -142,15 +157,21 @@ class AFKOptimizerApp:
         self.var_stop_macro = tk.BooleanVar(value=self.config.enable_stop_macro_on_restore)
         self.var_macro_path = tk.StringVar(value=self.config.macro_exe_path)
 
+        self.var_ui_theme = tk.StringVar(value=self.theme.name)
+        self.var_log_filter = tk.StringVar(value="all")
+
+        # Per-build widget registries
+        self._root_container: Optional[tk.Frame] = None
         self._setting_switches: list[ToggleSwitch] = []
-        self._setting_tk_widgets: list[tk.Widget] = []
+        self._setting_controls: list[Any] = []
+        self._setting_groups: list[tuple[tk.Label, list[tk.Widget]]] = []
         self._timer_switches: list[ToggleSwitch] = []
         self._timer_buttons: list[RoundedButton] = []
-        self._timer_tk_widgets: list[tk.Widget] = []
-        self._log_file_sig: tuple[int, int] = (-1, -1)
+        self._timer_controls: list[Any] = []
+        self._scroll_frames: dict[str, SmoothScrollFrame] = {}
 
         self._build_layout()
-        self._switch_page("control")
+        self._switch_page("control", animate=False)
         self._sync_mode_ui()
         self._sync_timer_ui()
 
@@ -164,7 +185,7 @@ class AFKOptimizerApp:
                 f"Chế độ treo máy đang bật từ {backup.get('activated_at', '?')}. "
                 "Chọn Quay về trạng thái ban đầu bất cứ lúc nào."
             )
-        elif not self.lbl_last_event.cget("text"):
+        elif not self._last_event_text:
             self._set_last_event(
                 f"Sẵn sàng với {len(self.topo['p_cores'])} luồng hiệu năng và {len(self.topo['e_cores'])} nhân tiết kiệm."
             )
@@ -177,697 +198,1331 @@ class AFKOptimizerApp:
         self.root.after(1000, self._timer_tick)
 
     # ------------------------------------------------------------------
-    # Asymmetric Two-Pane Layout
+    # Theme Rebuild & Chrome Helpers
     # ------------------------------------------------------------------
 
-    def _divider(self, parent: tk.Widget, bg: str = HAIRLINE, pady: tuple[int, int] = (14, 14)) -> tk.Frame:
-        line = tk.Frame(parent, bg=bg, height=1)
-        line.pack(fill=tk.X, pady=pady)
-        return line
+    def _on_theme_change(self, theme_name: str) -> None:
+        resolved = get_theme(theme_name)
+        if resolved.name == self.theme.name:
+            return
+        self._apply_theme(resolved.name)
+
+    def _toggle_theme_quick(self) -> None:
+        next_name = "light" if self.theme.is_dark else "dark"
+        self.var_ui_theme.set(next_name)
+        self._apply_theme(next_name)
+
+    def _apply_theme(self, theme_name: str) -> None:
+        saved_page = self.current_page
+        saved_event = self._last_event_text
+        saved_telemetry = dict(self._last_telemetry)
+        saved_log_text = self._raw_log_text
+        saved_settings_q = self._settings_query
+
+        self.animator.cancel_all()
+        self.theme = get_theme(theme_name)
+        self.config.ui_theme = self.theme.name
+        self.config.save()
+
+        self.root.configure(bg=self.theme.bg_mica)
+        apply_win11_window_style(self.root, self.theme)
+
+        if self._root_container is not None:
+            self._root_container.destroy()
+            self._root_container = None
+
+        self._setting_switches.clear()
+        self._setting_controls.clear()
+        self._setting_groups.clear()
+        self._timer_switches.clear()
+        self._timer_buttons.clear()
+        self._timer_controls.clear()
+        self._scroll_frames.clear()
+
+        self._build_layout()
+        self._switch_page(saved_page, animate=False)
+        self._sync_mode_ui()
+        self._sync_timer_ui()
+
+        if saved_log_text:
+            self._raw_log_text = saved_log_text
+            self._render_log_view()
+        if saved_event:
+            self._set_last_event(saved_event)
+        if saved_telemetry:
+            self._update_telemetry_ui(saved_telemetry)
+        if saved_settings_q:
+            self._filter_settings(saved_settings_q)
+
+        label = "Chế độ sáng" if not self.theme.is_dark else "Chế độ tối"
+        self._toast(f"Đã chuyển sang {label}", severity="info")
+
+    def _toast(self, message: str, severity: str = "info") -> None:
+        try:
+            self.toast.show(message, severity=severity)
+        except Exception:
+            pass
+
+    def _section_heading(self, parent: tk.Widget, text: str, pady: tuple[int, int] = (18, 8)) -> tk.Label:
+        lbl = tk.Label(
+            parent,
+            text=text,
+            font=self.fonts.f_body(10, "bold"),
+            fg=self.theme.ink_primary,
+            bg=self.theme.bg_stage,
+            anchor="w",
+        )
+        lbl.pack(fill=tk.X, pady=pady)
+        return lbl
+
+    # ------------------------------------------------------------------
+    # Shell Layout: Seamless Mica Navigation Pane + Layered Stage
+    # ------------------------------------------------------------------
 
     def _build_layout(self) -> None:
-        # Left WinUI Navigation & Telemetry Rail
-        rail = tk.Frame(self.root, bg=RAIL_BG, width=264)
+        t = self.theme
+        shell = tk.Frame(self.root, bg=t.bg_mica)
+        shell.pack(fill=tk.BOTH, expand=True)
+        self._root_container = shell
+
+        # Left NavigationView Pane (268px)
+        rail = tk.Frame(shell, bg=t.bg_mica, width=268)
         rail.pack(side=tk.LEFT, fill=tk.Y)
         rail.pack_propagate(False)
 
-        # Vertical structural hairline between rail and stage
-        tk.Frame(self.root, bg=HAIRLINE, width=1).pack(side=tk.LEFT, fill=tk.Y)
+        # Crisp 1px vertical separator
+        tk.Frame(shell, bg=t.border_divider, width=1).pack(side=tk.LEFT, fill=tk.Y)
 
-        # Right Main Stage
-        self.stage = tk.Frame(self.root, bg=STAGE_BG, padx=28, pady=24)
+        # Right Layered Content Stage
+        self.stage = tk.Frame(shell, bg=t.bg_stage)
         self.stage.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+
+        self._pages_host = tk.Frame(self.stage, bg=t.bg_stage)
+        self._pages_host.pack(fill=tk.BOTH, expand=True)
 
         self._build_rail(rail)
 
+        # Pages (control & settings use SmoothScrollFrame; log fills height)
+        ctrl_scroll = SmoothScrollFrame(self._pages_host, theme=t, animator=self.animator)
+        set_scroll = SmoothScrollFrame(self._pages_host, theme=t, animator=self.animator)
+        log_frame = tk.Frame(self._pages_host, bg=t.bg_stage)
+
+        self._scroll_frames["control"] = ctrl_scroll
+        self._scroll_frames["settings"] = set_scroll
         self.pages: dict[str, tk.Frame] = {
-            "control": tk.Frame(self.stage, bg=STAGE_BG),
-            "settings": tk.Frame(self.stage, bg=STAGE_BG),
-            "log": tk.Frame(self.stage, bg=STAGE_BG),
+            "control": ctrl_scroll,
+            "settings": set_scroll,
+            "log": log_frame,
         }
-        self._build_control_page(self.pages["control"])
-        self._build_settings_page(self.pages["settings"])
-        self._build_log_page(self.pages["log"])
+
+        ctrl_inner = tk.Frame(ctrl_scroll.content, bg=t.bg_stage, padx=30, pady=24)
+        ctrl_inner.pack(fill=tk.BOTH, expand=True)
+        self._build_control_page(ctrl_inner)
+
+        set_inner = tk.Frame(set_scroll.content, bg=t.bg_stage, padx=30, pady=24)
+        set_inner.pack(fill=tk.BOTH, expand=True)
+        self._build_settings_page(set_inner)
+
+        log_inner = tk.Frame(log_frame, bg=t.bg_stage, padx=30, pady=24)
+        log_inner.pack(fill=tk.BOTH, expand=True)
+        self._build_log_page(log_inner)
+
+        # Floating WinUI ToastBanner on top of stage
+        self.toast = ToastBanner(self.stage, theme=t, fonts=self.fonts, animator=self.animator)
 
     def _build_rail(self, rail: tk.Frame) -> None:
-        inner = tk.Frame(rail, bg=RAIL_BG, padx=18, pady=22)
+        t = self.theme
+        f = self.fonts
+        inner = tk.Frame(rail, bg=t.bg_mica, padx=16, pady=20)
         inner.pack(fill=tk.BOTH, expand=True)
 
-        # Brand / Subject Title
+        # Brand Header
+        brand = tk.Frame(inner, bg=t.bg_mica)
+        brand.pack(fill=tk.X, pady=(0, 16))
+        self.app_emblem = AppEmblem(brand, size=36, theme=t, fonts=f, parent_bg=t.bg_mica)
+        self.app_emblem.pack(side=tk.LEFT, padx=(2, 11))
+
+        brand_txt = tk.Frame(brand, bg=t.bg_mica)
+        brand_txt.pack(side=tk.LEFT, fill=tk.X, expand=True)
         tk.Label(
-            inner,
+            brand_txt,
             text="Taskbar Hero",
-            font=("Segoe UI", 16, "bold"),
-            fg=INK_PRIMARY,
-            bg=RAIL_BG,
+            font=f.f_display(13, "bold"),
+            fg=t.ink_primary,
+            bg=t.bg_mica,
             anchor="w",
         ).pack(fill=tk.X)
+
+        status_row = tk.Frame(brand_txt, bg=t.bg_mica)
+        status_row.pack(fill=tk.X, pady=(1, 0))
+        self.status_dot = StatusPulseDot(status_row, theme=t, animator=self.animator, parent_bg=t.bg_mica, size=10)
+        self.status_dot.pack(side=tk.LEFT, padx=(0, 5))
         self.lbl_rail_status = tk.Label(
-            inner,
-            text="Đang hoạt động bình thường",
-            font=("Segoe UI", 9),
-            fg=INK_MUTED,
-            bg=RAIL_BG,
+            status_row,
+            text="Chế độ bình thường",
+            font=f.f_body(8),
+            fg=t.ink_muted,
+            bg=t.bg_mica,
             anchor="w",
         )
-        self.lbl_rail_status.pack(fill=tk.X, pady=(2, 18))
+        self.lbl_rail_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        # Navigation buttons (WinUI NavigationView style with left indicator bar)
-        self.nav_buttons: dict[str, RoundedButton] = {}
-        for key, label in [
-            ("control", "Điều khiển chính"),
-            ("settings", "Cài đặt phần cứng"),
-            ("log", "Nhật ký"),
-        ]:
-            btn = RoundedButton(
-                inner,
-                text=label,
-                command=lambda k=key: self._switch_page(k),
-                bg_color=RAIL_BG,
-                hover_color="#2D3036",
-                fg_color=INK_SECONDARY,
-                height=42,
-                radius=8,
-                font=("Segoe UI", 10, "bold"),
-                parent_bg=RAIL_BG,
-                align="left",
-            )
-            btn.pack(fill=tk.X, pady=(0, 6))
-            self.nav_buttons[key] = btn
-
-        self._divider(inner, bg="#32353B", pady=(14, 14))
-
-        # Live Hardware Readout (flush tabular rows — clean, quiet, scannable)
-        tk.Label(
+        # Settings Search Box (PowerToys / Windows 11 Settings style)
+        self.settings_search = FluentSearchBox(
             inner,
-            text="Thông số trực tiếp",
-            font=("Segoe UI", 10, "bold"),
-            fg=INK_PRIMARY,
-            bg=RAIL_BG,
+            placeholder="Tìm kiếm cài đặt...",
+            on_change=self._on_settings_search,
+            theme=t,
+            fonts=f,
+        )
+        self.settings_search.pack(fill=tk.X, pady=(0, 16))
+
+        # NavigationView Rail with sliding vertical accent pill
+        self.nav_rail = FluentNavigationRail(
+            inner,
+            items=[
+                ("control", ICONS["home"], "Tổng quan"),
+                ("settings", ICONS["settings"], "Cài đặt phần cứng"),
+                ("log", ICONS["log"], "Nhật ký hoạt động"),
+            ],
+            on_select=lambda key: self._switch_page(key, animate=True),
+            theme=t,
+            fonts=f,
+            animator=self.animator,
+            parent_bg=t.bg_mica,
+        )
+        self.nav_rail.pack(fill=tk.X)
+
+        # Quiet hardware topology caption
+        tk.Frame(inner, bg=t.border_divider, height=1).pack(fill=tk.X, pady=(18, 14))
+        topo_card = FluentCard(inner, theme=t, padx=12, pady=10, bg_color=t.bg_card_secondary, border_color=t.border_divider)
+        topo_card.pack(fill=tk.X)
+        tk.Label(
+            topo_card,
+            text="Cấu hình CPU phát hiện",
+            font=f.f_body(8, "bold"),
+            fg=t.ink_muted,
+            bg=t.bg_card_secondary,
             anchor="w",
-        ).pack(fill=tk.X, pady=(0, 10))
+        ).pack(fill=tk.X)
+        tk.Label(
+            topo_card,
+            text=f"{len(self.topo['p_cores'])} luồng hiệu năng, {len(self.topo['e_cores'])} nhân tiết kiệm",
+            font=f.f_body(9),
+            fg=t.ink_secondary,
+            bg=t.bg_card_secondary,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(2, 0))
 
-        self.metric_labels: dict[str, tk.Label] = {}
-        rows = [
-            ("gpu_temp", "Nhiệt độ GPU"),
-            ("gpu_power", "Công suất GPU"),
-            ("gpu_clock", "Xung nhịp GPU"),
-            ("gpu_vram", "Bộ nhớ VRAM"),
-            ("cpu_perf", "Xung nhịp CPU"),
-            ("game_state", "TaskBarHero"),
-            ("display_out", "Ngõ ra hình"),
-            ("display_hz", "Màn hình"),
-            ("power_plan", "Chế độ nguồn"),
-            ("battery", "Pin"),
-        ]
-        for key, caption in rows:
-            r = tk.Frame(inner, bg=RAIL_BG)
-            r.pack(fill=tk.X, pady=3)
-            tk.Label(r, text=caption, font=("Segoe UI", 9), fg=INK_MUTED, bg=RAIL_BG).pack(side=tk.LEFT)
-            val = tk.Label(r, text="—", font=("Segoe UI", 9, "bold"), fg=INK_PRIMARY, bg=RAIL_BG)
-            val.pack(side=tk.RIGHT)
-            self.metric_labels[key] = val
-
-        # Bottom Admin Action / Status
-        bottom = tk.Frame(inner, bg=RAIL_BG)
+        # Bottom Utility Footer (Theme switch + Admin badge/action)
+        bottom = tk.Frame(inner, bg=t.bg_mica)
         bottom.pack(side=tk.BOTTOM, fill=tk.X)
+
+        theme_icon = ICONS["light"] if t.is_dark else ICONS["dark"]
+        theme_lbl = "Chuyển sang giao diện sáng" if t.is_dark else "Chuyển sang giao diện tối"
+        RoundedButton(
+            bottom,
+            text=theme_lbl,
+            command=self._toggle_theme_quick,
+            bg_color=t.bg_mica,
+            hover_color=t.bg_nav_hover,
+            fg_color=t.ink_secondary,
+            border_color=t.border_divider,
+            height=36,
+            radius=6,
+            font=f.f_body(9),
+            parent_bg=t.bg_mica,
+            align="left",
+            icon=theme_icon,
+            icon_font=f.f_icon(11),
+            theme=t,
+            animator=self.animator,
+        ).pack(fill=tk.X, pady=(0, 8))
+
         if self.admin_mode:
+            badge = tk.Frame(bottom, bg=t.sage_bg, highlightbackground=t.sage_border, highlightthickness=1, padx=10, pady=7)
+            badge.pack(fill=tk.X)
+            if f.icon:
+                tk.Label(badge, text=ICONS["shield"], font=f.f_icon(10), fg=t.sage, bg=t.sage_bg).pack(side=tk.LEFT, padx=(0, 7))
             tk.Label(
-                bottom,
-                text="Đang chạy với quyền quản trị",
-                font=("Segoe UI", 9),
-                fg=ACCENT_SAGE,
-                bg=RAIL_BG,
+                badge,
+                text="Quyền quản trị viên",
+                font=f.f_body(8, "bold"),
+                fg=t.sage,
+                bg=t.sage_bg,
                 anchor="w",
-            ).pack(fill=tk.X)
+            ).pack(side=tk.LEFT)
         else:
             RoundedButton(
                 bottom,
                 text="Mở lại bằng quyền quản trị",
                 command=self._elevate_now,
-                bg_color=ACCENT_AMBER,
-                hover_color=ACCENT_AMBER_HOVER,
-                fg_color=INK_ON_ACCENT,
-                height=42,
-                radius=8,
-                font=("Segoe UI", 9, "bold"),
-                parent_bg=RAIL_BG,
+                bg_color=t.amber,
+                hover_color=t.amber_hover,
+                fg_color="#111111",
+                height=38,
+                radius=6,
+                font=f.f_body(9, "bold"),
+                parent_bg=t.bg_mica,
+                icon=ICONS["shield"],
+                icon_font=f.f_icon(10),
+                theme=t,
+                animator=self.animator,
             ).pack(fill=tk.X)
 
     # ------------------------------------------------------------------
-    # Page 1: Primary Control, Thermal Gauge, Timer & Macro
+    # Page 1: Tổng quan (Dashboard + Hero Toggle + Telemetry Grid + Timer + Macro)
     # ------------------------------------------------------------------
 
     def _build_control_page(self, page: tk.Frame) -> None:
-        # Centerpiece: State Headline + Precision Thermal Horizon + Big Toggle
-        self.lbl_hero_title = tk.Label(
-            page,
-            text="Chế độ bình thường",
-            font=("Segoe UI", 20, "bold"),
-            fg=INK_PRIMARY,
-            bg=STAGE_BG,
-            anchor="w",
-        )
-        self.lbl_hero_title.pack(fill=tk.X)
+        t = self.theme
+        f = self.fonts
 
-        self.lbl_hero_desc = tk.Label(
-            page,
-            text="Giảm xung CPU, khóa xung GPU, hạ màn hình về 60 Hz và giữ nguyên thời gian chờ màn hình khi sạc.",
-            font=("Segoe UI", 10),
-            fg=INK_SECONDARY,
-            bg=STAGE_BG,
-            anchor="w",
-            wraplength=620,
-            justify=tk.LEFT,
-        )
-        self.lbl_hero_desc.pack(fill=tk.X, pady=(4, 14))
-
-        self.thermal_bar = ThermalHorizonBar(page, parent_bg=STAGE_BG)
-        self.thermal_bar.pack(fill=tk.X, pady=(0, 16))
-
-        self.btn_master = RoundedButton(
-            page,
-            text="Bật chế độ treo máy",
-            command=self._on_master_toggle,
-            bg_color=ACCENT_BLUE,
-            hover_color=ACCENT_BLUE_HOVER,
-            fg_color=INK_ON_ACCENT,
-            height=62,
-            radius=10,
-            font=("Segoe UI", 13, "bold"),
-            parent_bg=STAGE_BG,
-        )
-        self.btn_master.pack(fill=tk.X)
-
-        self._divider(page, pady=(20, 16))
-
-        # Section: Safe Scheduled Shutdown
-        t_hdr = tk.Frame(page, bg=STAGE_BG)
-        t_hdr.pack(fill=tk.X, pady=(0, 10))
-        tk.Label(
-            t_hdr,
-            text="Hẹn giờ tắt máy an toàn",
-            font=("Segoe UI", 12, "bold"),
-            fg=INK_PRIMARY,
-            bg=STAGE_BG,
-        ).pack(side=tk.LEFT)
-        self.lbl_timer_status = tk.Label(
-            t_hdr,
-            text="Chưa đặt lịch",
-            font=("Segoe UI", 10, "bold"),
-            fg=INK_MUTED,
-            bg=STAGE_BG,
-        )
-        self.lbl_timer_status.pack(side=tk.RIGHT)
-
-        # Quick duration buttons (big, easy to tap)
-        preset_row = tk.Frame(page, bg=STAGE_BG)
-        preset_row.pack(fill=tk.X, pady=(0, 12))
-        for hrs in (2, 4, 6, 8, 12):
-            b = RoundedButton(
-                preset_row,
-                text=f"{hrs} giờ",
-                command=lambda h=hrs: self._apply_preset_hours(h),
-                bg_color=CONTROL_BG,
-                hover_color=CONTROL_HOVER,
-                fg_color=INK_PRIMARY,
-                border_color=HAIRLINE,
-                height=40,
-                width=92,
-                radius=8,
-                font=("Segoe UI", 9, "bold"),
-                parent_bg=STAGE_BG,
-            )
-            b.pack(side=tk.LEFT, padx=(0, 8))
-            self._timer_buttons.append(b)
-
-        # Countdown vs Clock Time selector
-        mode_row = tk.Frame(page, bg=STAGE_BG)
-        mode_row.pack(fill=tk.X, pady=(0, 12))
-
-        rb_cd = tk.Radiobutton(
-            mode_row, text="Đếm ngược", variable=self.var_timer_mode, value="countdown",
-            font=("Segoe UI", 10), fg=INK_PRIMARY, bg=STAGE_BG,
-            activebackground=STAGE_BG, activeforeground=INK_PRIMARY, selectcolor=INPUT_BG,
-            command=self._save_config,
-        )
-        rb_cd.pack(side=tk.LEFT)
-        self._timer_tk_widgets.append(rb_cd)
-
-        sp_h = tk.Spinbox(
-            mode_row, from_=0, to=24, textvariable=self.var_timer_hours, width=4,
-            font=("Segoe UI", 11, "bold"), bg=INPUT_BG, fg=INK_PRIMARY,
-            buttonbackground=CONTROL_BG, insertbackground=INK_PRIMARY, relief=tk.FLAT,
-            command=self._save_config,
-        )
-        sp_h.pack(side=tk.LEFT, padx=(8, 4), ipady=4)
-        self._timer_tk_widgets.append(sp_h)
-        tk.Label(mode_row, text="giờ", font=("Segoe UI", 9), fg=INK_SECONDARY, bg=STAGE_BG).pack(side=tk.LEFT, padx=(0, 8))
-
-        sp_m = tk.Spinbox(
-            mode_row, from_=0, to=59, textvariable=self.var_timer_minutes, width=4,
-            font=("Segoe UI", 11, "bold"), bg=INPUT_BG, fg=INK_PRIMARY,
-            buttonbackground=CONTROL_BG, insertbackground=INK_PRIMARY, relief=tk.FLAT,
-            command=self._save_config,
-        )
-        sp_m.pack(side=tk.LEFT, padx=(0, 4), ipady=4)
-        self._timer_tk_widgets.append(sp_m)
-        tk.Label(mode_row, text="phút", font=("Segoe UI", 9), fg=INK_SECONDARY, bg=STAGE_BG).pack(side=tk.LEFT, padx=(0, 20))
-
-        rb_clk = tk.Radiobutton(
-            mode_row, text="Đúng giờ", variable=self.var_timer_mode, value="clock",
-            font=("Segoe UI", 10), fg=INK_PRIMARY, bg=STAGE_BG,
-            activebackground=STAGE_BG, activeforeground=INK_PRIMARY, selectcolor=INPUT_BG,
-            command=self._save_config,
-        )
-        rb_clk.pack(side=tk.LEFT)
-        self._timer_tk_widgets.append(rb_clk)
-
-        sp_ch = tk.Spinbox(
-            mode_row, from_=0, to=23, format="%02.0f", textvariable=self.var_clock_hour, width=4,
-            font=("Segoe UI", 11, "bold"), bg=INPUT_BG, fg=INK_PRIMARY,
-            buttonbackground=CONTROL_BG, insertbackground=INK_PRIMARY, relief=tk.FLAT,
-            command=self._save_config,
-        )
-        sp_ch.pack(side=tk.LEFT, padx=(8, 3), ipady=4)
-        self._timer_tk_widgets.append(sp_ch)
-        tk.Label(mode_row, text=":", font=("Segoe UI", 11, "bold"), fg=INK_SECONDARY, bg=STAGE_BG).pack(side=tk.LEFT)
-
-        sp_cm = tk.Spinbox(
-            mode_row, from_=0, to=59, format="%02.0f", textvariable=self.var_clock_minute, width=4,
-            font=("Segoe UI", 11, "bold"), bg=INPUT_BG, fg=INK_PRIMARY,
-            buttonbackground=CONTROL_BG, insertbackground=INK_PRIMARY, relief=tk.FLAT,
-            command=self._save_config,
-        )
-        sp_cm.pack(side=tk.LEFT, padx=(3, 0), ipady=4)
-        self._timer_tk_widgets.append(sp_cm)
-
-        # Timer switches
-        sw_row = tk.Frame(page, bg=STAGE_BG)
-        sw_row.pack(fill=tk.X, pady=(0, 14))
-
-        sw_sd = ToggleSwitch(sw_row, self.var_timer_shutdown, command=self._save_config, parent_bg=STAGE_BG)
-        sw_sd.pack(side=tk.LEFT)
-        self._timer_switches.append(sw_sd)
-        tk.Label(sw_row, text="Tắt máy sau khi khôi phục (chờ 30 giây)", font=("Segoe UI", 9), fg=INK_PRIMARY, bg=STAGE_BG).pack(side=tk.LEFT, padx=(8, 22))
-
-        sw_cg = ToggleSwitch(sw_row, self.var_timer_close_game, command=self._save_config, parent_bg=STAGE_BG)
-        sw_cg.pack(side=tk.LEFT)
-        self._timer_switches.append(sw_cg)
-        tk.Label(sw_row, text="Đóng nhẹ TaskBarHero để lưu tiến độ", font=("Segoe UI", 9), fg=INK_SECONDARY, bg=STAGE_BG).pack(side=tk.LEFT, padx=(8, 0))
-
-        # Big Timer Action Buttons
-        t_btns = tk.Frame(page, bg=STAGE_BG)
-        t_btns.pack(fill=tk.X)
-
-        self.btn_timer_toggle = RoundedButton(
-            t_btns,
-            text="Bật hẹn giờ",
-            command=self._on_timer_toggle,
-            bg_color=CONTROL_BG,
-            hover_color=CONTROL_HOVER,
-            fg_color=INK_PRIMARY,
-            border_color=ACCENT_BLUE,
-            height=48,
-            width=220,
-            radius=9,
-            font=("Segoe UI", 10, "bold"),
-            parent_bg=STAGE_BG,
-        )
-        self.btn_timer_toggle.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        self.btn_abort_shutdown = RoundedButton(
-            t_btns,
-            text="Hủy tắt máy",
-            command=self._on_abort_shutdown,
-            bg_color=ACCENT_CORAL,
-            hover_color=ACCENT_CORAL_HOVER,
-            fg_color="#FFFFFF",
-            height=48,
-            width=190,
-            radius=9,
-            font=("Segoe UI", 10, "bold"),
-            parent_bg=STAGE_BG,
-        )
-
-        self._divider(page, pady=(20, 16))
-
-        # Section: Macro Auto-Stop
-        m_hdr = tk.Frame(page, bg=STAGE_BG)
-        m_hdr.pack(fill=tk.X, pady=(0, 10))
-        tk.Label(
-            m_hdr,
-            text="Ứng dụng Macro",
-            font=("Segoe UI", 12, "bold"),
-            fg=INK_PRIMARY,
-            bg=STAGE_BG,
-        ).pack(side=tk.LEFT)
-
-        m_sw_box = tk.Frame(m_hdr, bg=STAGE_BG)
-        m_sw_box.pack(side=tk.RIGHT)
-        tk.Label(m_sw_box, text="Tự dừng khi kết thúc", font=("Segoe UI", 9), fg=INK_SECONDARY, bg=STAGE_BG).pack(side=tk.LEFT, padx=(0, 8))
-        ToggleSwitch(m_sw_box, self.var_stop_macro, command=self._save_config, parent_bg=STAGE_BG).pack(side=tk.RIGHT)
-
-        m_row = tk.Frame(page, bg=STAGE_BG)
-        m_row.pack(fill=tk.X)
-
-        ent_mc = tk.Entry(
-            m_row,
-            textvariable=self.var_macro_path,
-            font=("Segoe UI", 10),
-            bg=INPUT_BG,
-            fg=INK_PRIMARY,
-            insertbackground=INK_PRIMARY,
-            relief=tk.FLAT,
-            highlightbackground=HAIRLINE,
-            highlightthickness=1,
-        )
-        ent_mc.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=9, padx=(0, 10))
-        ent_mc.bind("<FocusOut>", lambda _e: self._save_config())
-
-        RoundedButton(
-            m_row,
-            text="Chọn tệp",
-            command=self._browse_macro_exe,
-            bg_color=CONTROL_BG,
-            hover_color=CONTROL_HOVER,
-            fg_color=INK_PRIMARY,
-            border_color=HAIRLINE,
-            height=42,
-            width=106,
-            radius=8,
-            font=("Segoe UI", 9, "bold"),
-            parent_bg=STAGE_BG,
-        ).pack(side=tk.LEFT, padx=(0, 8))
-
-        RoundedButton(
-            m_row,
-            text="Dừng ngay",
-            command=self._on_stop_macro_now,
-            bg_color="#473A2B",
-            hover_color="#594835",
-            fg_color=ACCENT_AMBER,
-            border_color="#63503A",
-            height=42,
-            width=114,
-            radius=8,
-            font=("Segoe UI", 9, "bold"),
-            parent_bg=STAGE_BG,
-        ).pack(side=tk.RIGHT)
-
-        # Single quiet last-event line at bottom
-        self.lbl_last_event = tk.Label(
-            page,
-            text="",
-            font=("Segoe UI", 9),
-            fg=INK_MUTED,
-            bg=STAGE_BG,
-            anchor="w",
-        )
-        self.lbl_last_event.pack(side=tk.BOTTOM, fill=tk.X, pady=(12, 0))
-
-    # ------------------------------------------------------------------
-    # Page 2: Clean Flat WinUI Settings Rows (No Boxed Card Clutter)
-    # ------------------------------------------------------------------
-
-    def _build_settings_page(self, page: tk.Frame) -> None:
+        # Page Title
         tk.Label(
             page,
-            text="Cài đặt phần cứng",
-            font=("Segoe UI", 18, "bold"),
-            fg=INK_PRIMARY,
-            bg=STAGE_BG,
+            text="Tổng quan",
+            font=f.f_display(22, "bold"),
+            fg=t.ink_primary,
+            bg=t.bg_stage,
             anchor="w",
         ).pack(fill=tk.X)
         tk.Label(
             page,
-            text="Mọi thay đổi tự động lưu. Cài đặt tạm khóa khi chế độ treo máy đang bật để bảo toàn dữ liệu khôi phục.",
-            font=("Segoe UI", 9),
-            fg=INK_MUTED,
-            bg=STAGE_BG,
+            text="Tối ưu phần cứng an toàn, bảo vệ nhiệt độ GPU/CPU và khôi phục chính xác 100%.",
+            font=f.f_body(9),
+            fg=t.ink_muted,
+            bg=t.bg_stage,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(3, 18))
+
+        # Hero Status & Master Action Card
+        self.hero_card = FluentCard(page, theme=t, padx=20, pady=18)
+        self.hero_card.pack(fill=tk.X)
+
+        hero_top = tk.Frame(self.hero_card, bg=t.bg_card)
+        hero_top.pack(fill=tk.X)
+
+        hero_left = tk.Frame(hero_top, bg=t.bg_card)
+        hero_left.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 18))
+
+        title_row = tk.Frame(hero_left, bg=t.bg_card)
+        title_row.pack(fill=tk.X)
+        self._lbl_hero_icon = tk.Label(
+            title_row,
+            text=ICONS["power"] if f.icon else "◉",
+            font=f.f_icon(15) if f.icon else f.f_display(14, "bold"),
+            fg=t.accent,
+            bg=t.bg_card,
+        )
+        self._lbl_hero_icon.pack(side=tk.LEFT, padx=(0, 10))
+        self.lbl_hero_title = tk.Label(
+            title_row,
+            text="Chế độ bình thường",
+            font=f.f_display(16, "bold"),
+            fg=t.ink_primary,
+            bg=t.bg_card,
+            anchor="w",
+        )
+        self.lbl_hero_title.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self.lbl_hero_desc = tk.Label(
+            hero_left,
+            text="Giảm xung CPU, khóa xung GPU, hạ màn hình về 60 Hz và giữ nguyên thời gian chờ màn hình khi sạc.",
+            font=f.f_body(9),
+            fg=t.ink_secondary,
+            bg=t.bg_card,
+            anchor="w",
+            justify=tk.LEFT,
+            wraplength=390,
+        )
+        self.lbl_hero_desc.pack(fill=tk.X, pady=(6, 0))
+
+        self.btn_master = RoundedButton(
+            hero_top,
+            text="Bật chế độ treo máy",
+            command=self._on_master_toggle,
+            bg_color=t.accent,
+            hover_color=t.accent_hover,
+            pressed_color=t.accent_pressed,
+            fg_color=t.ink_on_accent,
+            border_color=t.accent,
+            height=48,
+            width=232,
+            radius=6,
+            font=f.f_body(10, "bold"),
+            parent_bg=t.bg_card,
+            icon=ICONS["power"],
+            icon_font=f.f_icon(11),
+            theme=t,
+            animator=self.animator,
+        )
+        self.btn_master.pack(side=tk.RIGHT, anchor="center")
+
+        tk.Frame(self.hero_card, bg=t.border_divider, height=1).pack(fill=tk.X, pady=(16, 12))
+
+        self.thermal_bar = ThermalHorizonBar(
+            self.hero_card,
+            parent_bg=t.bg_card,
+            theme=t,
+            fonts=f,
+            animator=self.animator,
+        )
+        self.thermal_bar.pack(fill=tk.X)
+
+        # Live Telemetry 4-Tile Grid
+        self._section_heading(page, "Thông số phần cứng trực tiếp", pady=(18, 8))
+        grid = tk.Frame(page, bg=t.bg_stage)
+        grid.pack(fill=tk.X)
+        for col in range(4):
+            grid.columnconfigure(col, weight=1, uniform="tile")
+
+        self.metric_labels: dict[str, tk.Label] = {}
+
+        # Tile 1: GPU
+        tile_gpu = FluentCard(grid, theme=t, padx=14, pady=12)
+        tile_gpu.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        self._tile_header(tile_gpu, ICONS["gpu"], "Đồ họa GPU")
+        self.metric_labels["gpu_temp"] = self._tile_primary(tile_gpu, "—")
+        self.metric_labels["gpu_power"] = self._tile_kv(tile_gpu, "Công suất")
+        self.metric_labels["gpu_clock"] = self._tile_kv(tile_gpu, "Xung nhịp")
+        self.metric_labels["gpu_vram"] = self._tile_kv(tile_gpu, "VRAM")
+
+        # Tile 2: CPU & Game
+        tile_cpu = FluentCard(grid, theme=t, padx=14, pady=12)
+        tile_cpu.grid(row=0, column=1, sticky="nsew", padx=6)
+        self._tile_header(tile_cpu, ICONS["cpu"], "CPU & Game")
+        self.metric_labels["cpu_perf"] = self._tile_primary(tile_cpu, "—")
+        self.metric_labels["game_state"] = self._tile_kv(tile_cpu, "TaskBarHero")
+
+        # Tile 3: Display
+        tile_disp = FluentCard(grid, theme=t, padx=14, pady=12)
+        tile_disp.grid(row=0, column=2, sticky="nsew", padx=6)
+        self._tile_header(tile_disp, ICONS["display"], "Màn hình")
+        self.metric_labels["display_hz"] = self._tile_primary(tile_disp, "—")
+        self.metric_labels["display_out"] = self._tile_kv(tile_disp, "Ngõ ra")
+
+        # Tile 4: Power & Battery
+        tile_pwr = FluentCard(grid, theme=t, padx=14, pady=12)
+        tile_pwr.grid(row=0, column=3, sticky="nsew", padx=(6, 0))
+        self._tile_header(tile_pwr, ICONS["battery"], "Nguồn & Pin")
+        self.metric_labels["battery"] = self._tile_primary(tile_pwr, "—")
+        self.metric_labels["power_plan"] = self._tile_kv(tile_pwr, "Power Plan")
+
+        # Section: Scheduled Safe Shutdown Expander
+        self._section_heading(page, "Tự động hóa", pady=(18, 8))
+
+        timer_exp = SettingsExpander(
+            page,
+            title="Hẹn giờ tắt máy an toàn",
+            subtitle="Chưa đặt lịch",
+            icon=ICONS["timer"],
+            expanded=True,
+            theme=t,
+            fonts=f,
+            animator=self.animator,
+        )
+        timer_exp.pack(fill=tk.X, pady=(0, 8))
+
+        # Keep direct reference for status text updates
+        self.lbl_timer_status = tk.Label(
+            timer_exp.control_frame,
+            text="Chưa đặt lịch",
+            font=f.f_body(9, "bold"),
+            fg=t.ink_muted,
+            bg=t.bg_card,
+        )
+        self.lbl_timer_status.pack(side=tk.LEFT, padx=(0, 12))
+
+        self.btn_timer_toggle = RoundedButton(
+            timer_exp.control_frame,
+            text="Bật hẹn giờ",
+            command=self._on_timer_toggle,
+            bg_color=t.bg_control,
+            hover_color=t.bg_control_hover,
+            fg_color=t.ink_primary,
+            border_color=t.accent,
+            height=34,
+            width=126,
+            radius=6,
+            font=f.f_body(9, "bold"),
+            parent_bg=t.bg_card,
+            theme=t,
+            animator=self.animator,
+        )
+        self.btn_timer_toggle.pack(side=tk.LEFT)
+
+        self.btn_abort_shutdown = RoundedButton(
+            timer_exp.control_frame,
+            text="Hủy tắt máy",
+            command=self._on_abort_shutdown,
+            bg_color=t.coral,
+            hover_color=t.coral_hover,
+            fg_color="#FFFFFF",
+            border_color=t.coral,
+            height=34,
+            width=116,
+            radius=6,
+            font=f.f_body(9, "bold"),
+            parent_bg=t.bg_card,
+            theme=t,
+            animator=self.animator,
+        )
+
+        # Row 1: Quick duration presets
+        r_presets = timer_exp.add_row(
+            "Chọn nhanh thời gian",
+            "Đặt chế độ đếm ngược chỉ với một chạm.",
+        )
+        for hrs in (2, 4, 6, 8, 12):
+            b = RoundedButton(
+                r_presets,
+                text=f"{hrs}h",
+                command=lambda h=hrs: self._apply_preset_hours(h),
+                bg_color=t.bg_control,
+                hover_color=t.bg_control_hover,
+                fg_color=t.ink_primary,
+                border_color=t.border_control,
+                height=30,
+                width=48,
+                radius=6,
+                font=f.f_body(9, "bold"),
+                parent_bg=t.bg_card_secondary,
+                theme=t,
+                animator=self.animator,
+            )
+            b.pack(side=tk.LEFT, padx=(4, 0))
+            self._timer_buttons.append(b)
+
+        # Row 2: Countdown vs Clock Time selector
+        r_mode = timer_exp.add_row(
+            "Chế độ hẹn giờ",
+            "Chọn đếm ngược theo khoảng thời gian hoặc đúng giờ trong ngày.",
+        )
+        seg_tmode = SegmentedControl(
+            r_mode,
+            variable=self.var_timer_mode,
+            options=[("countdown", "Đếm ngược"), ("clock", "Đúng giờ")],
+            command=lambda _v: self._save_config(),
+            height=30,
+            segment_width=86,
+            theme=t,
+            fonts=f,
+            animator=self.animator,
+            parent_bg=t.bg_card_secondary,
+        )
+        seg_tmode.pack(side=tk.LEFT, padx=(0, 12))
+        self._timer_controls.append(seg_tmode)
+
+        nb_h = FluentNumberBox(r_mode, self.var_timer_hours, 0, 24, width=3, command=self._save_config, theme=t, fonts=f)
+        nb_h.pack(side=tk.LEFT)
+        tk.Label(r_mode, text="g", font=f.f_body(8), fg=t.ink_muted, bg=t.bg_card_secondary).pack(side=tk.LEFT, padx=(3, 6))
+        nb_m = FluentNumberBox(r_mode, self.var_timer_minutes, 0, 59, width=3, command=self._save_config, theme=t, fonts=f)
+        nb_m.pack(side=tk.LEFT)
+        tk.Label(r_mode, text="p", font=f.f_body(8), fg=t.ink_muted, bg=t.bg_card_secondary).pack(side=tk.LEFT, padx=(3, 12))
+
+        nb_ch = FluentNumberBox(r_mode, self.var_clock_hour, 0, 23, width=3, fmt="%02.0f", command=self._save_config, theme=t, fonts=f)
+        nb_ch.pack(side=tk.LEFT)
+        tk.Label(r_mode, text=":", font=f.f_body(9, "bold"), fg=t.ink_secondary, bg=t.bg_card_secondary).pack(side=tk.LEFT, padx=2)
+        nb_cm = FluentNumberBox(r_mode, self.var_clock_minute, 0, 59, width=3, fmt="%02.0f", command=self._save_config, theme=t, fonts=f)
+        nb_cm.pack(side=tk.LEFT)
+        self._timer_controls.extend([nb_h, nb_m, nb_ch, nb_cm])
+
+        # Row 3: Shutdown after restore
+        r_sd = timer_exp.add_row(
+            "Tắt máy sau khi khôi phục",
+            "Giữ khoảng chờ an toàn 30 giây để bạn có thể hủy nếu cần.",
+        )
+        sw_sd = ToggleSwitch(r_sd, self.var_timer_shutdown, command=self._save_config, parent_bg=t.bg_card_secondary, theme=t, animator=self.animator)
+        sw_sd.pack(side=tk.RIGHT)
+        self._timer_switches.append(sw_sd)
+
+        # Row 4: Graceful close game
+        r_cg = timer_exp.add_row(
+            "Đóng nhẹ TaskBarHero để lưu tiến độ",
+            "Gửi lệnh đóng bình thường (không force-kill) trước khi tắt máy.",
+        )
+        sw_cg = ToggleSwitch(r_cg, self.var_timer_close_game, command=self._save_config, parent_bg=t.bg_card_secondary, theme=t, animator=self.animator)
+        sw_cg.pack(side=tk.RIGHT)
+        self._timer_switches.append(sw_cg)
+
+        # Macro Expander
+        macro_exp = SettingsExpander(
+            page,
+            title="Ứng dụng Macro",
+            subtitle="Tự động dừng công cụ Macro trước khi khôi phục hoặc tắt máy.",
+            icon=ICONS["macro"],
+            expanded=True,
+            theme=t,
+            fonts=f,
+            animator=self.animator,
+        )
+        macro_exp.pack(fill=tk.X, pady=(0, 12))
+        tk.Label(
+            macro_exp.control_frame,
+            text="Tự dừng khi kết thúc",
+            font=f.f_body(8),
+            fg=t.ink_secondary,
+            bg=t.bg_card,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ToggleSwitch(
+            macro_exp.control_frame,
+            self.var_stop_macro,
+            command=self._save_config,
+            parent_bg=t.bg_card,
+            theme=t,
+            animator=self.animator,
+        ).pack(side=tk.RIGHT)
+
+        r_mc = macro_exp.add_row("Đường dẫn tệp thực thi", "Ví dụ: tinytask.exe hoặc chọn trực tiếp tệp .exe.")
+        ent_mc = FluentEntry(
+            r_mc,
+            variable=self.var_macro_path,
+            theme=t,
+            fonts=f,
+            on_focus_out=self._save_config,
+        )
+        ent_mc.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        ent_mc.configure(width=230)
+
+        RoundedButton(
+            r_mc,
+            text="Chọn tệp",
+            command=self._browse_macro_exe,
+            bg_color=t.bg_control,
+            hover_color=t.bg_control_hover,
+            fg_color=t.ink_primary,
+            border_color=t.border_control,
+            height=34,
+            width=96,
+            radius=6,
+            font=f.f_body(9, "bold"),
+            parent_bg=t.bg_card_secondary,
+            icon=ICONS["folder"],
+            icon_font=f.f_icon(10),
+            theme=t,
+            animator=self.animator,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        RoundedButton(
+            r_mc,
+            text="Dừng ngay",
+            command=self._on_stop_macro_now,
+            bg_color=t.amber_bg,
+            hover_color=t.amber_border,
+            fg_color=t.amber,
+            border_color=t.amber_border,
+            height=34,
+            width=102,
+            radius=6,
+            font=f.f_body(9, "bold"),
+            parent_bg=t.bg_card_secondary,
+            icon=ICONS["stop"],
+            icon_font=f.f_icon(9),
+            theme=t,
+            animator=self.animator,
+        ).pack(side=tk.RIGHT)
+
+        # Quiet Last-Event Strip
+        ev_card = FluentCard(page, theme=t, padx=14, pady=9, bg_color=t.bg_card_secondary, border_color=t.border_divider)
+        ev_card.pack(fill=tk.X, pady=(4, 4))
+        if f.icon:
+            tk.Label(ev_card, text=ICONS["info"], font=f.f_icon(10), fg=t.ink_muted, bg=t.bg_card_secondary).pack(side=tk.LEFT, padx=(0, 8))
+        self.lbl_last_event = tk.Label(
+            ev_card,
+            text="",
+            font=f.f_body(8),
+            fg=t.ink_muted,
+            bg=t.bg_card_secondary,
+            anchor="w",
+        )
+        self.lbl_last_event.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+    def _tile_header(self, parent: tk.Widget, icon: str, title: str) -> None:
+        t = self.theme
+        f = self.fonts
+        hdr = tk.Frame(parent, bg=t.bg_card)
+        hdr.pack(fill=tk.X, pady=(0, 6))
+        if f.icon:
+            tk.Label(hdr, text=icon, font=f.f_icon(11), fg=t.accent, bg=t.bg_card).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(hdr, text=title, font=f.f_body(8, "bold"), fg=t.ink_muted, bg=t.bg_card, anchor="w").pack(side=tk.LEFT)
+
+    def _tile_primary(self, parent: tk.Widget, text: str) -> tk.Label:
+        lbl = tk.Label(
+            parent,
+            text=text,
+            font=self.fonts.f_display(15, "bold"),
+            fg=self.theme.ink_primary,
+            bg=self.theme.bg_card,
+            anchor="w",
+        )
+        lbl.pack(fill=tk.X, pady=(0, 6))
+        return lbl
+
+    def _tile_kv(self, parent: tk.Widget, key: str) -> tk.Label:
+        t = self.theme
+        r = tk.Frame(parent, bg=t.bg_card)
+        r.pack(fill=tk.X, pady=1)
+        tk.Label(r, text=key, font=self.fonts.f_body(8), fg=t.ink_muted, bg=t.bg_card).pack(side=tk.LEFT)
+        val = tk.Label(r, text="—", font=self.fonts.f_body(8, "bold"), fg=t.ink_secondary, bg=t.bg_card)
+        val.pack(side=tk.RIGHT)
+        return val
+
+    # ------------------------------------------------------------------
+    # Page 2: Cài đặt phần cứng (Authentic Windows 11 Settings Cards)
+    # ------------------------------------------------------------------
+
+    def _build_settings_page(self, page: tk.Frame) -> None:
+        t = self.theme
+        f = self.fonts
+
+        tk.Label(
+            page,
+            text="Cài đặt phần cứng",
+            font=f.f_display(22, "bold"),
+            fg=t.ink_primary,
+            bg=t.bg_stage,
+            anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            page,
+            text="Mọi thay đổi tự động lưu vào config.json và áp dụng trong lần kích hoạt tiếp theo.",
+            font=f.f_body(9),
+            fg=t.ink_muted,
+            bg=t.bg_stage,
             anchor="w",
         ).pack(fill=tk.X, pady=(3, 14))
 
-        # Setting 1: CPU Power Plan
-        r1 = self._make_flat_setting(
+        self.settings_infobar = FluentInfoBar(
             page,
-            "Giới hạn hiệu năng CPU",
-            "Tắt Turbo Boost bằng Power Plan riêng, giữ nguyên thời gian chờ màn hình khi sạc và đóng nắp.",
-            self.var_cpu_plan,
+            title="Sẵn sàng tùy chỉnh",
+            message="Tất cả thay đổi chỉ tác động lên phiên treo máy và luôn giữ nguyên Power Plan gốc của Windows.",
+            severity="info",
+            theme=t,
+            fonts=f,
         )
-        self.lbl_cpu_max_val = tk.Label(r1, text=f"{self.var_cpu_max.get()}%", font=("Segoe UI", 9, "bold"), fg=ACCENT_BLUE, bg=STAGE_BG, width=5)
-        self.lbl_cpu_max_val.pack(side=tk.RIGHT)
-        sc_cpu = tk.Scale(
-            r1, from_=35, to=75, orient=tk.HORIZONTAL, variable=self.var_cpu_max,
-            showvalue=False, bg=STAGE_BG, fg=INK_PRIMARY, troughcolor=INPUT_BG,
-            highlightthickness=0, bd=0, length=130, sliderlength=15,
-            command=lambda v: (self.lbl_cpu_max_val.config(text=f"{int(float(v))}%"), self._save_config()),
-        )
-        sc_cpu.pack(side=tk.RIGHT, padx=(4, 4))
-        self._setting_tk_widgets.append(sc_cpu)
+        self.settings_infobar.pack(fill=tk.X, pady=(0, 8))
 
-        # Setting 2: Process E-Core
-        r2 = self._make_flat_setting(
+        self._lbl_settings_empty = tk.Label(
             page,
-            "Chạy TaskBarHero trên nhân tiết kiệm",
-            "Ghim game sang E-Core và giảm ưu tiên, không tác động tới ứng dụng Macro.",
-            self.var_proc_opt,
+            text="Không tìm thấy cài đặt phù hợp với từ khóa.",
+            font=f.f_body(10),
+            fg=t.ink_muted,
+            bg=t.bg_stage,
+            pady=28,
         )
-        sw_eco = ToggleSwitch(r2, self.var_ecoqos, command=self._save_config, parent_bg=STAGE_BG)
+
+        # Group 1: Bộ xử lý (CPU)
+        h_cpu = self._section_heading(page, "Bộ xử lý (CPU)", pady=(14, 8))
+        g_cpu: list[tk.Widget] = []
+
+        exp_cpu = SettingsExpander(
+            page,
+            title="Giới hạn hiệu năng CPU",
+            subtitle="Tắt Turbo Boost bằng Power Plan riêng, giữ nguyên thời gian chờ màn hình khi sạc và đóng nắp.",
+            icon=ICONS["cpu"],
+            expanded=True,
+            search_keywords="cpu turbo power plan xung nhip",
+            theme=t,
+            fonts=f,
+            animator=self.animator,
+        )
+        exp_cpu.pack(fill=tk.X, pady=(0, 6))
+        sw_cpu = ToggleSwitch(exp_cpu.control_frame, self.var_cpu_plan, command=self._save_config, parent_bg=t.bg_card, theme=t, animator=self.animator)
+        sw_cpu.pack(side=tk.RIGHT)
+        self._setting_switches.append(sw_cpu)
+
+        r_cpu_max = exp_cpu.add_row("Trạng thái CPU tối đa", "Khuyến nghị 45–55% để giảm mạnh nhiệt độ mà vẫn mượt.")
+        self.lbl_cpu_max_val = tk.Label(
+            r_cpu_max, text=f"{self.var_cpu_max.get()}%", font=f.f_body(9, "bold"), fg=t.accent, bg=t.bg_card_secondary, width=5, anchor="e"
+        )
+        self.lbl_cpu_max_val.pack(side=tk.RIGHT)
+        sl_cpu = FluentSlider(
+            r_cpu_max,
+            variable=self.var_cpu_max,
+            from_=35,
+            to=75,
+            resolution=1,
+            width=164,
+            command=lambda v: (self.lbl_cpu_max_val.config(text=f"{int(v)}%"), self._save_config()),
+            theme=t,
+            animator=self.animator,
+            parent_bg=t.bg_card_secondary,
+        )
+        sl_cpu.pack(side=tk.RIGHT, padx=(0, 8))
+        self._setting_controls.append(sl_cpu)
+        g_cpu.append(exp_cpu)
+
+        exp_ec = SettingsExpander(
+            page,
+            title="Chạy TaskBarHero trên nhân tiết kiệm",
+            subtitle="Ghim game sang E-Core và giảm ưu tiên, không tác động tới ứng dụng Macro.",
+            icon=ICONS["ecore"],
+            expanded=True,
+            search_keywords="ecore e-core affinity ecoqos taskBarHero nhan tiet kiem",
+            theme=t,
+            fonts=f,
+            animator=self.animator,
+        )
+        exp_ec.pack(fill=tk.X, pady=(0, 6))
+        sw_proc = ToggleSwitch(exp_ec.control_frame, self.var_proc_opt, command=self._save_config, parent_bg=t.bg_card, theme=t, animator=self.animator)
+        sw_proc.pack(side=tk.RIGHT)
+        self._setting_switches.append(sw_proc)
+
+        r_ec_cnt = exp_ec.add_row("Số nhân E-Core phân bổ", f"Tối đa {self.max_ecores} nhân trên CPU này.")
+        nb_ec = FluentNumberBox(r_ec_cnt, self.var_ecore_count, 2, max(2, self.max_ecores), width=4, command=self._save_config, theme=t, fonts=f)
+        nb_ec.pack(side=tk.RIGHT)
+        self._setting_controls.append(nb_ec)
+
+        r_eco = exp_ec.add_row("Bật Windows EcoQoS", "Đặt chế độ hiệu suất điện năng thấp cho tiến trình game.")
+        sw_eco = ToggleSwitch(r_eco, self.var_ecoqos, command=self._save_config, parent_bg=t.bg_card_secondary, theme=t, animator=self.animator)
         sw_eco.pack(side=tk.RIGHT)
         self._setting_switches.append(sw_eco)
-        tk.Label(r2, text="EcoQoS", font=("Segoe UI", 9), fg=INK_SECONDARY, bg=STAGE_BG).pack(side=tk.RIGHT, padx=(10, 6))
-        sp_ec = tk.Spinbox(
-            r2, from_=2, to=self.max_ecores, textvariable=self.var_ecore_count, width=3,
-            font=("Segoe UI", 10, "bold"), bg=INPUT_BG, fg=INK_PRIMARY,
-            buttonbackground=CONTROL_BG, insertbackground=INK_PRIMARY, relief=tk.FLAT,
-            command=self._save_config,
-        )
-        sp_ec.pack(side=tk.RIGHT, ipady=2)
-        tk.Label(r2, text="Số nhân", font=("Segoe UI", 9), fg=INK_SECONDARY, bg=STAGE_BG).pack(side=tk.RIGHT, padx=(0, 6))
-        self._setting_tk_widgets.append(sp_ec)
+        g_cpu.append(exp_ec)
+        self._setting_groups.append((h_cpu, g_cpu))
 
-        # Setting 3: GPU Clock Lock
-        r3 = self._make_flat_setting(
+        # Group 2: Đồ họa (GPU)
+        h_gpu = self._section_heading(page, "Đồ họa (GPU)", pady=(14, 8))
+        g_gpu: list[tk.Widget] = []
+
+        exp_gpu = SettingsExpander(
             page,
-            "Giới hạn xung nhịp GPU",
-            "Khóa trần xung GPU NVIDIA để giảm nhiệt và công suất, tự mở khóa khi khôi phục.",
-            self.var_gpu_lock,
+            title="Giới hạn xung nhịp GPU NVIDIA",
+            subtitle="Khóa trần xung đồ họa để giảm nhiệt và công suất, tự mở khóa khi khôi phục.",
+            icon=ICONS["gpu"],
+            expanded=True,
+            search_keywords="gpu nvidia clock mhz xung nhip khoa xung",
+            theme=t,
+            fonts=f,
+            animator=self.animator,
         )
-        self.lbl_gpu_mhz_val = tk.Label(r3, text=f"{self.var_gpu_max_mhz.get()} MHz", font=("Segoe UI", 9, "bold"), fg=ACCENT_BLUE, bg=STAGE_BG, width=8)
+        exp_gpu.pack(fill=tk.X, pady=(0, 6))
+        sw_gpu = ToggleSwitch(exp_gpu.control_frame, self.var_gpu_lock, command=self._save_config, parent_bg=t.bg_card, theme=t, animator=self.animator)
+        sw_gpu.pack(side=tk.RIGHT)
+        self._setting_switches.append(sw_gpu)
+
+        r_gpu_mhz = exp_gpu.add_row("Trần xung GPU", "Khuyến nghị 420–510 MHz khi treo game 2D.")
+        self.lbl_gpu_mhz_val = tk.Label(
+            r_gpu_mhz, text=f"{self.var_gpu_max_mhz.get()} MHz", font=f.f_body(9, "bold"), fg=t.accent, bg=t.bg_card_secondary, width=8, anchor="e"
+        )
         self.lbl_gpu_mhz_val.pack(side=tk.RIGHT)
-        sc_gpu = tk.Scale(
-            r3, from_=300, to=900, resolution=30, orient=tk.HORIZONTAL, variable=self.var_gpu_max_mhz,
-            showvalue=False, bg=STAGE_BG, fg=INK_PRIMARY, troughcolor=INPUT_BG,
-            highlightthickness=0, bd=0, length=120, sliderlength=15,
-            command=lambda v: (self.lbl_gpu_mhz_val.config(text=f"{int(float(v))} MHz"), self._save_config()),
+        sl_gpu = FluentSlider(
+            r_gpu_mhz,
+            variable=self.var_gpu_max_mhz,
+            from_=300,
+            to=900,
+            resolution=30,
+            width=164,
+            command=lambda v: (self.lbl_gpu_mhz_val.config(text=f"{int(v)} MHz"), self._save_config()),
+            theme=t,
+            animator=self.animator,
+            parent_bg=t.bg_card_secondary,
         )
-        sc_gpu.pack(side=tk.RIGHT, padx=(4, 4))
-        self._setting_tk_widgets.append(sc_gpu)
+        sl_gpu.pack(side=tk.RIGHT, padx=(0, 8))
+        self._setting_controls.append(sl_gpu)
+        g_gpu.append(exp_gpu)
 
-        # Setting 4a: Display Profile (Auto / Laptop / External) + Soft Standby
-        dm_row = tk.Frame(page, bg=STAGE_BG, pady=7)
-        dm_row.pack(fill=tk.X)
-        dm_left = tk.Frame(dm_row, bg=STAGE_BG)
-        dm_left.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
-        tk.Label(dm_left, text="Chế độ màn hình", font=("Segoe UI", 10, "bold"), fg=INK_PRIMARY, bg=STAGE_BG, anchor="w").pack(anchor="w")
-        tk.Label(
-            dm_left,
-            text="Tự nhận diện màn laptop hay màn rời HDMI/DisplayPort; tùy chọn đưa màn rời vào Standby mềm.",
-            font=("Segoe UI", 9),
-            fg=INK_MUTED,
-            bg=STAGE_BG,
-            anchor="w",
-            wraplength=340,
-            justify=tk.LEFT,
-        ).pack(anchor="w", pady=(1, 0))
+        card_fps = SettingsCard(
+            page,
+            title="Giới hạn FPS của TaskBarHero",
+            subtitle="Chọn giữ nguyên FPS gốc hoặc giới hạn 30 FPS qua NVIDIA Profile khi treo máy.",
+            icon=ICONS["fps"],
+            search_keywords="fps frame rate 30 nvidia profile",
+            theme=t,
+            fonts=f,
+        )
+        card_fps.pack(fill=tk.X, pady=(0, 6))
+        seg_fps = SegmentedControl(
+            card_fps.control_frame,
+            variable=self.var_game_fps_mode,
+            options=[("keep", "Giữ nguyên"), ("cap_30", "30 FPS")],
+            command=lambda _v: self._save_config(),
+            height=32,
+            segment_width=90,
+            theme=t,
+            fonts=f,
+            animator=self.animator,
+            parent_bg=t.bg_card,
+        )
+        seg_fps.pack(side=tk.RIGHT)
+        self._setting_controls.append(seg_fps)
+        g_gpu.append(card_fps)
+        self._setting_groups.append((h_gpu, g_gpu))
 
-        dm_right = tk.Frame(dm_row, bg=STAGE_BG)
-        dm_right.pack(side=tk.RIGHT)
-        sw_sb = ToggleSwitch(dm_right, self.var_ext_standby, command=self._save_config, parent_bg=STAGE_BG)
-        sw_sb.pack(side=tk.RIGHT, padx=(6, 0))
+        # Group 3: Màn hình
+        h_disp = self._section_heading(page, "Màn hình", pady=(14, 8))
+        g_disp: list[tk.Widget] = []
+
+        exp_dm = SettingsExpander(
+            page,
+            title="Chế độ màn hình",
+            subtitle="Tự nhận diện màn laptop hay màn rời HDMI/DisplayPort.",
+            icon=ICONS["display"],
+            expanded=True,
+            search_keywords="display monitor hdmi displayport laptop man hinh standby",
+            theme=t,
+            fonts=f,
+            animator=self.animator,
+        )
+        exp_dm.pack(fill=tk.X, pady=(0, 6))
+        seg_dm = SegmentedControl(
+            exp_dm.control_frame,
+            variable=self.var_display_mode,
+            options=[("auto", "Tự động"), ("laptop", "Laptop"), ("external", "Màn rời")],
+            command=lambda _v: self._save_config(),
+            height=32,
+            segment_width=76,
+            theme=t,
+            fonts=f,
+            animator=self.animator,
+            parent_bg=t.bg_card,
+        )
+        seg_dm.pack(side=tk.RIGHT)
+        self._setting_controls.append(seg_dm)
+
+        r_sb = exp_dm.add_row(
+            "Standby mềm cho màn rời",
+            "Đưa màn hình vào chế độ chờ mà không ngắt kết nối cổng HDMI/DP (tránh lỗi HPD).",
+        )
+        sw_sb = ToggleSwitch(r_sb, self.var_ext_standby, command=self._save_config, parent_bg=t.bg_card_secondary, theme=t, animator=self.animator)
+        sw_sb.pack(side=tk.RIGHT)
         self._setting_switches.append(sw_sb)
-        tk.Label(dm_right, text="Standby màn rời", font=("Segoe UI", 9), fg=INK_SECONDARY, bg=STAGE_BG).pack(side=tk.RIGHT, padx=(10, 4))
-        for val, lbl in [("external", "Màn rời"), ("laptop", "Laptop"), ("auto", "Tự động")]:
-            rb = tk.Radiobutton(
-                dm_right,
-                text=lbl,
-                variable=self.var_display_mode,
-                value=val,
-                font=("Segoe UI", 9),
-                fg=INK_PRIMARY,
-                bg=STAGE_BG,
-                activebackground=STAGE_BG,
-                activeforeground=INK_PRIMARY,
-                selectcolor=INPUT_BG,
-                command=self._save_config,
-            )
-            rb.pack(side=tk.RIGHT, padx=(4, 0))
-            self._setting_tk_widgets.append(rb)
-        self._divider(page, pady=(2, 2))
+        g_disp.append(exp_dm)
 
-        # Setting 4b: Display Refresh Rate & Brightness
-        r4 = self._make_flat_setting(
+        exp_hz = SettingsExpander(
             page,
-            "Hạ tần số quét và độ sáng màn hình",
-            "Chuyển về 60 Hz không đổi độ phân giải hay tọa độ chuột, không sửa timeout màn hình AC.",
-            self.var_refresh_drop,
+            title="Hạ tần số quét và độ sáng màn hình",
+            subtitle="Chuyển về 60 Hz không đổi độ phân giải hay tọa độ chuột, không sửa timeout màn hình AC.",
+            icon=ICONS["brightness"],
+            expanded=True,
+            search_keywords="60hz refresh rate hz tan so quet do sang brightness",
+            theme=t,
+            fonts=f,
+            animator=self.animator,
         )
-        self.lbl_br_val = tk.Label(r4, text=f"{self.var_brightness_val.get()}%", font=("Segoe UI", 9, "bold"), fg=ACCENT_BLUE, bg=STAGE_BG, width=4)
-        self.lbl_br_val.pack(side=tk.RIGHT)
-        sc_br = tk.Scale(
-            r4, from_=0, to=30, orient=tk.HORIZONTAL, variable=self.var_brightness_val,
-            showvalue=False, bg=STAGE_BG, fg=INK_PRIMARY, troughcolor=INPUT_BG,
-            highlightthickness=0, bd=0, length=75, sliderlength=14,
-            command=lambda v: (self.lbl_br_val.config(text=f"{int(float(v))}%"), self._save_config()),
-        )
-        sc_br.pack(side=tk.RIGHT, padx=(4, 4))
-        sw_br = ToggleSwitch(r4, self.var_brightness_drop, command=self._save_config, parent_bg=STAGE_BG)
-        sw_br.pack(side=tk.RIGHT, padx=(4, 4))
+        exp_hz.pack(fill=tk.X, pady=(0, 6))
+        sw_hz = ToggleSwitch(exp_hz.control_frame, self.var_refresh_drop, command=self._save_config, parent_bg=t.bg_card, theme=t, animator=self.animator)
+        sw_hz.pack(side=tk.RIGHT)
+        self._setting_switches.append(sw_hz)
+
+        r_br = exp_hz.add_row("Giảm độ sáng màn laptop", "Tự khôi phục độ sáng gốc khi tắt chế độ treo máy.")
+        sw_br = ToggleSwitch(r_br, self.var_brightness_drop, command=self._save_config, parent_bg=t.bg_card_secondary, theme=t, animator=self.animator)
+        sw_br.pack(side=tk.RIGHT, padx=(10, 0))
         self._setting_switches.append(sw_br)
-        tk.Label(r4, text="Độ sáng", font=("Segoe UI", 9), fg=INK_SECONDARY, bg=STAGE_BG).pack(side=tk.RIGHT)
-        self._setting_tk_widgets.append(sc_br)
 
-        # Setting 5: Background Apps
-        r5 = self._make_flat_setting(
+        self.lbl_br_val = tk.Label(
+            r_br, text=f"{self.var_brightness_val.get()}%", font=f.f_body(9, "bold"), fg=t.accent, bg=t.bg_card_secondary, width=4, anchor="e"
+        )
+        self.lbl_br_val.pack(side=tk.RIGHT)
+        sl_br = FluentSlider(
+            r_br,
+            variable=self.var_brightness_val,
+            from_=0,
+            to=30,
+            resolution=1,
+            width=124,
+            command=lambda v: (self.lbl_br_val.config(text=f"{int(v)}%"), self._save_config()),
+            theme=t,
+            animator=self.animator,
+            parent_bg=t.bg_card_secondary,
+        )
+        sl_br.pack(side=tk.RIGHT, padx=(0, 6))
+        self._setting_controls.append(sl_br)
+        g_disp.append(exp_hz)
+        self._setting_groups.append((h_disp, g_disp))
+
+        # Group 4: Ứng dụng nền & An toàn hệ thống
+        h_sys = self._section_heading(page, "Ứng dụng nền & An toàn hệ thống", pady=(14, 8))
+        g_sys: list[tk.Widget] = []
+
+        exp_apps = SettingsExpander(
             page,
-            "Tạm đóng ứng dụng chạy nền",
-            "Tắt Lively Wallpaper và mở lại khi khôi phục. Không đóng phần mềm điều khiển từ xa.",
-            self.var_stop_lively,
+            title="Tạm đóng ứng dụng chạy nền",
+            subtitle="Tắt Lively Wallpaper và mở lại khi khôi phục. Không đóng phần mềm điều khiển từ xa.",
+            icon=ICONS["apps"],
+            expanded=True,
+            search_keywords="lively wallpaper discord edge background app ung dung nen",
+            theme=t,
+            fonts=f,
+            animator=self.animator,
         )
-        for var, txt in [(self.var_stop_edge, "Edge"), (self.var_stop_discord, "Discord")]:
-            sw_a = ToggleSwitch(r5, var, command=self._save_config, parent_bg=STAGE_BG)
-            sw_a.pack(side=tk.RIGHT)
-            self._setting_switches.append(sw_a)
-            tk.Label(r5, text=txt, font=("Segoe UI", 9), fg=INK_SECONDARY, bg=STAGE_BG).pack(side=tk.RIGHT, padx=(10, 6))
+        exp_apps.pack(fill=tk.X, pady=(0, 6))
+        sw_lv = ToggleSwitch(exp_apps.control_frame, self.var_stop_lively, command=self._save_config, parent_bg=t.bg_card, theme=t, animator=self.animator)
+        sw_lv.pack(side=tk.RIGHT)
+        self._setting_switches.append(sw_lv)
 
-        # Setting 6: Keep-Awake & Thermal Alert
-        r6 = self._make_flat_setting(
+        r_dc = exp_apps.add_row("Discord", "Tạm đóng Discord khi bật chế độ treo máy.")
+        sw_dc = ToggleSwitch(r_dc, self.var_stop_discord, command=self._save_config, parent_bg=t.bg_card_secondary, theme=t, animator=self.animator)
+        sw_dc.pack(side=tk.RIGHT)
+        self._setting_switches.append(sw_dc)
+
+        r_ed = exp_apps.add_row("Microsoft Edge", "Tạm đóng Edge khi bật chế độ treo máy.")
+        sw_ed = ToggleSwitch(r_ed, self.var_stop_edge, command=self._save_config, parent_bg=t.bg_card_secondary, theme=t, animator=self.animator)
+        sw_ed.pack(side=tk.RIGHT)
+        self._setting_switches.append(sw_ed)
+        g_sys.append(exp_apps)
+
+        exp_safe = SettingsExpander(
             page,
-            "Giữ máy tỉnh khi gập nắp",
-            "Chặn Windows Modern Standby tự ngủ và cảnh báo nếu nhiệt độ GPU vượt ngưỡng.",
-            self.var_keep_awake,
-            show_divider=False,
+            title="Giữ máy tỉnh & Cảnh báo nhiệt độ",
+            subtitle="Chặn Windows Modern Standby tự ngủ khi gập nắp và cảnh báo nếu GPU vượt ngưỡng.",
+            icon=ICONS["shield"],
+            expanded=True,
+            search_keywords="keep awake sleep modern standby thermal temp nhiet do canh bao",
+            theme=t,
+            fonts=f,
+            animator=self.animator,
         )
-        sp_th = tk.Spinbox(
-            r6, from_=60, to=88, textvariable=self.var_thermal_limit, width=4,
-            font=("Segoe UI", 10, "bold"), bg=INPUT_BG, fg=INK_PRIMARY,
-            buttonbackground=CONTROL_BG, insertbackground=INK_PRIMARY, relief=tk.FLAT,
-            command=self._save_config,
+        exp_safe.pack(fill=tk.X, pady=(0, 6))
+        sw_ka = ToggleSwitch(exp_safe.control_frame, self.var_keep_awake, command=self._save_config, parent_bg=t.bg_card, theme=t, animator=self.animator)
+        sw_ka.pack(side=tk.RIGHT)
+        self._setting_switches.append(sw_ka)
+
+        r_th = exp_safe.add_row("Ngưỡng cảnh báo nhiệt GPU", "Ghi cảnh báo vào nhật ký khi nhiệt độ đạt mốc này.")
+        self.lbl_th_val = tk.Label(
+            r_th, text=f"{self.var_thermal_limit.get()} °C", font=f.f_body(9, "bold"), fg=t.accent, bg=t.bg_card_secondary, width=6, anchor="e"
         )
-        sp_th.pack(side=tk.RIGHT, ipady=2)
-        tk.Label(r6, text="Cảnh báo (°C)", font=("Segoe UI", 9), fg=INK_SECONDARY, bg=STAGE_BG).pack(side=tk.RIGHT, padx=(0, 6))
-        self._setting_tk_widgets.append(sp_th)
+        self.lbl_th_val.pack(side=tk.RIGHT)
+        sl_th = FluentSlider(
+            r_th,
+            variable=self.var_thermal_limit,
+            from_=60,
+            to=88,
+            resolution=1,
+            width=150,
+            command=lambda v: (self.lbl_th_val.config(text=f"{int(v)} °C"), self._save_config()),
+            theme=t,
+            animator=self.animator,
+            parent_bg=t.bg_card_secondary,
+        )
+        sl_th.pack(side=tk.RIGHT, padx=(0, 8))
+        self._setting_controls.append(sl_th)
+        g_sys.append(exp_safe)
+        self._setting_groups.append((h_sys, g_sys))
 
-    def _make_flat_setting(
-        self,
-        parent: tk.Frame,
-        title: str,
-        subtitle: str,
-        var: tk.BooleanVar,
-        show_divider: bool = True,
-    ) -> tk.Frame:
-        row = tk.Frame(parent, bg=STAGE_BG, pady=8)
-        row.pack(fill=tk.X)
+        # Group 5: Giao diện (Always unlocked — safe to change anytime)
+        h_ui = self._section_heading(page, "Giao diện", pady=(14, 8))
+        card_theme = SettingsCard(
+            page,
+            title="Chủ đề ứng dụng",
+            subtitle="Chọn giao diện tối hoặc sáng theo phong cách Windows 11 Settings.",
+            icon=ICONS["theme"],
+            search_keywords="theme dark light mau sac giao dien chu de",
+            theme=t,
+            fonts=f,
+        )
+        card_theme.pack(fill=tk.X, pady=(0, 12))
+        SegmentedControl(
+            card_theme.control_frame,
+            variable=self.var_ui_theme,
+            options=[("dark", "Tối"), ("light", "Sáng")],
+            command=self._on_theme_change,
+            height=32,
+            segment_width=76,
+            theme=t,
+            fonts=f,
+            animator=self.animator,
+            parent_bg=t.bg_card,
+        ).pack(side=tk.RIGHT)
+        self._setting_groups.append((h_ui, [card_theme]))
 
-        left = tk.Frame(row, bg=STAGE_BG)
-        left.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 12))
-        tk.Label(left, text=title, font=("Segoe UI", 10, "bold"), fg=INK_PRIMARY, bg=STAGE_BG, anchor="w").pack(anchor="w")
-        tk.Label(left, text=subtitle, font=("Segoe UI", 9), fg=INK_MUTED, bg=STAGE_BG, anchor="w", wraplength=355, justify=tk.LEFT).pack(anchor="w", pady=(1, 0))
+    def _on_settings_search(self, query: str) -> None:
+        self._settings_query = query
+        if query and self.current_page != "settings":
+            self._switch_page("settings", animate=True)
+        self._filter_settings(query)
 
-        right = tk.Frame(row, bg=STAGE_BG)
-        right.pack(side=tk.RIGHT)
-        sw = ToggleSwitch(right, var, command=self._save_config, parent_bg=STAGE_BG)
-        sw.pack(side=tk.RIGHT, padx=(14, 0))
-        self._setting_switches.append(sw)
+    def _filter_settings(self, query: str) -> None:
+        q = query.strip().lower()
+        total_visible = 0
+        for heading, cards in self._setting_groups:
+            visible_in_group = 0
+            for card in cards:
+                text = getattr(card, "search_text", "")
+                matched = (not q) or (q in text)
+                if matched:
+                    card.pack(fill=tk.X, pady=(0, 6))
+                    visible_in_group += 1
+                    total_visible += 1
+                else:
+                    card.pack_forget()
+            if visible_in_group > 0:
+                heading.pack(before=next(c for c in cards if c.winfo_manager() == "pack"), fill=tk.X, pady=(14, 8))
+            else:
+                heading.pack_forget()
 
-        if show_divider:
-            self._divider(parent, pady=(2, 2))
-        return right
+        if q and total_visible == 0:
+            self._lbl_settings_empty.pack(fill=tk.X)
+        else:
+            self._lbl_settings_empty.pack_forget()
 
     # ------------------------------------------------------------------
-    # Page 3: Activity Log
+    # Page 3: Nhật ký hoạt động (Filterable Fluent Log Viewer)
     # ------------------------------------------------------------------
 
     def _build_log_page(self, page: tk.Frame) -> None:
-        hdr = tk.Frame(page, bg=STAGE_BG)
+        t = self.theme
+        f = self.fonts
+
+        hdr = tk.Frame(page, bg=t.bg_stage)
         hdr.pack(fill=tk.X, pady=(0, 12))
 
+        title_box = tk.Frame(hdr, bg=t.bg_stage)
+        title_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
         tk.Label(
-            hdr,
+            title_box,
             text="Nhật ký hoạt động",
-            font=("Segoe UI", 18, "bold"),
-            fg=INK_PRIMARY,
-            bg=STAGE_BG,
-        ).pack(side=tk.LEFT)
+            font=f.f_display(22, "bold"),
+            fg=t.ink_primary,
+            bg=t.bg_stage,
+            anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            title_box,
+            text="Tự động đồng bộ trực tiếp từ data/afk_optimizer.log.",
+            font=f.f_body(9),
+            fg=t.ink_muted,
+            bg=t.bg_stage,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(2, 0))
+
+        actions = tk.Frame(hdr, bg=t.bg_stage)
+        actions.pack(side=tk.RIGHT, anchor="s")
 
         RoundedButton(
-            hdr,
+            actions,
+            text="Sao chép",
+            command=self._copy_log,
+            bg_color=t.bg_control,
+            hover_color=t.bg_control_hover,
+            fg_color=t.ink_primary,
+            border_color=t.border_control,
+            height=34,
+            width=98,
+            radius=6,
+            font=f.f_body(9, "bold"),
+            parent_bg=t.bg_stage,
+            icon=ICONS["copy"],
+            icon_font=f.f_icon(10),
+            theme=t,
+            animator=self.animator,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        RoundedButton(
+            actions,
+            text="Làm mới",
+            command=lambda: (self._reload_log_from_file(force=True), self._toast("Đã tải lại nhật ký", "info")),
+            bg_color=t.bg_control,
+            hover_color=t.bg_control_hover,
+            fg_color=t.ink_primary,
+            border_color=t.border_control,
+            height=34,
+            width=96,
+            radius=6,
+            font=f.f_body(9, "bold"),
+            parent_bg=t.bg_stage,
+            icon=ICONS["refresh"],
+            icon_font=f.f_icon(10),
+            theme=t,
+            animator=self.animator,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        RoundedButton(
+            actions,
             text="Xóa nhật ký",
             command=self._clear_log,
-            bg_color=CONTROL_BG,
-            hover_color=CONTROL_HOVER,
-            fg_color=INK_PRIMARY,
-            border_color=HAIRLINE,
-            height=40,
-            width=124,
-            radius=8,
-            font=("Segoe UI", 9, "bold"),
-            parent_bg=STAGE_BG,
-        ).pack(side=tk.RIGHT)
+            bg_color=t.coral_bg,
+            hover_color=t.coral_border,
+            fg_color=t.coral_text,
+            border_color=t.coral_border,
+            height=34,
+            width=112,
+            radius=6,
+            font=f.f_body(9, "bold"),
+            parent_bg=t.bg_stage,
+            icon=ICONS["delete"],
+            icon_font=f.f_icon(10),
+            theme=t,
+            animator=self.animator,
+        ).pack(side=tk.LEFT)
 
-        log_wrap = tk.Frame(page, bg=INPUT_BG, highlightbackground=HAIRLINE, highlightthickness=1)
+        # Filter Toolbar
+        bar = tk.Frame(page, bg=t.bg_stage)
+        bar.pack(fill=tk.X, pady=(0, 12))
+
+        SegmentedControl(
+            bar,
+            variable=self.var_log_filter,
+            options=[("all", "Tất cả"), ("warn", "Cảnh báo & Lỗi"), ("restore", "Khôi phục")],
+            command=lambda _v: self._render_log_view(),
+            height=32,
+            segment_width=102,
+            theme=t,
+            fonts=f,
+            animator=self.animator,
+            parent_bg=t.bg_stage,
+        ).pack(side=tk.LEFT)
+
+        log_search = FluentSearchBox(
+            bar,
+            placeholder="Lọc dòng nhật ký...",
+            on_change=self._on_log_search,
+            theme=t,
+            fonts=f,
+        )
+        log_search.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(14, 0))
+
+        # Log Surface Card
+        log_wrap = tk.Frame(page, bg=t.bg_card, highlightbackground=t.border_card, highlightthickness=1)
         log_wrap.pack(fill=tk.BOTH, expand=True)
 
         self.txt_log = tk.Text(
             log_wrap,
-            font=("Consolas", 9),
-            bg=INPUT_BG,
-            fg="#D6D9DE",
-            insertbackground=INK_PRIMARY,
+            font=f.f_mono(9),
+            bg=t.bg_card,
+            fg=t.ink_secondary,
+            insertbackground=t.ink_primary,
+            selectbackground=t.accent_subtle,
+            selectforeground=t.ink_primary,
             relief=tk.FLAT,
-            padx=14,
-            pady=12,
+            padx=16,
+            pady=14,
             state=tk.DISABLED,
             wrap=tk.WORD,
+            spacing1=2,
+            spacing3=2,
         )
-        sb = tk.Scrollbar(log_wrap, command=self.txt_log.yview)
+        self.txt_log.tag_configure("ts", foreground=t.ink_muted)
+        self.txt_log.tag_configure("warn", foreground=t.amber)
+        self.txt_log.tag_configure("error", foreground=t.coral_text)
+        self.txt_log.tag_configure("ok", foreground=t.sage)
+
+        sb = tk.Scrollbar(
+            log_wrap,
+            command=self.txt_log.yview,
+            bg=t.bg_card,
+            troughcolor=t.bg_card,
+            activebackground=t.ink_muted,
+            highlightthickness=0,
+            bd=0,
+            width=10,
+        )
         self.txt_log.configure(yscrollcommand=sb.set)
-        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        sb.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 2), pady=2)
         self.txt_log.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
+    def _on_log_search(self, query: str) -> None:
+        self._log_query = query
+        self._render_log_view()
+
+    def _filter_log_lines(self, content: str) -> list[str]:
+        mode = str(self.var_log_filter.get())
+        q = self._log_query.strip().lower()
+        lines = content.splitlines()
+        out: list[str] = []
+        for ln in lines:
+            low = ln.lower()
+            if mode == "warn" and not any(k in low for k in ("cảnh báo", "lỗi", "thất bại", "error", "warning")):
+                continue
+            if mode == "restore" and not any(k in low for k in ("khôi phục", "mở khóa", "tắt máy", "hủy")):
+                continue
+            if q and q not in low:
+                continue
+            out.append(ln)
+        return out
+
+    def _insert_styled_line(self, line: str) -> None:
+        low = line.lower()
+        tag = ""
+        if any(k in low for k in ("lỗi", "thất bại", "error")):
+            tag = "error"
+        elif any(k in low for k in ("cảnh báo", "warning", "hủy")):
+            tag = "warn"
+        elif any(k in low for k in ("khôi phục", "đã bật", "đã tắt", "hoàn tất", "thành công", "ok")):
+            tag = "ok"
+
+        if line.startswith("[") and "]" in line:
+            split_idx = line.index("]") + 1
+            self.txt_log.insert(tk.END, line[:split_idx], "ts")
+            if tag:
+                self.txt_log.insert(tk.END, line[split_idx:] + "\n", tag)
+            else:
+                self.txt_log.insert(tk.END, line[split_idx:] + "\n")
+        else:
+            if tag:
+                self.txt_log.insert(tk.END, line + "\n", tag)
+            else:
+                self.txt_log.insert(tk.END, line + "\n")
+
+    def _render_log_view(self) -> None:
+        if not hasattr(self, "txt_log"):
+            return
+        mode = str(self.var_log_filter.get())
+        q = self._log_query.strip()
+        self.txt_log.configure(state=tk.NORMAL)
+        self.txt_log.delete("1.0", tk.END)
+        if self._raw_log_text:
+            lines = self._raw_log_text.splitlines() if (mode == "all" and not q) else self._filter_log_lines(self._raw_log_text)
+            for ln in lines:
+                self._insert_styled_line(ln)
+            self.txt_log.see(tk.END)
+        self.txt_log.configure(state=tk.DISABLED)
+
+    def _copy_log(self) -> None:
+        text = self.txt_log.get("1.0", tk.END).strip()
+        if not text:
+            self._toast("Nhật ký hiện đang trống", "warning")
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self._toast("Đã sao chép nhật ký vào bộ nhớ tạm", "success")
+        except Exception:
+            self._toast("Không sao chép được nhật ký", "error")
+
     # ------------------------------------------------------------------
-    # Navigation & State Sync
+    # Navigation & Smooth Page Entrance Transition
     # ------------------------------------------------------------------
 
-    def _switch_page(self, key: str) -> None:
+    def _switch_page(self, key: str, animate: bool = True) -> None:
+        if key not in self.pages:
+            return
+        changed = key != self.current_page
         self.current_page = key
+        self.nav_rail.select(key, animate=animate)
+
         if key == "log":
             self._reload_log_from_file()
+
         for k, frame in self.pages.items():
-            if k == key:
-                frame.pack(fill=tk.BOTH, expand=True)
-            else:
-                frame.pack_forget()
-        for k, btn in self.nav_buttons.items():
-            if k == key:
-                btn.set_style(
-                    bg_color="#30333A",
-                    hover_color="#30333A",
-                    fg_color=INK_PRIMARY,
-                    left_indicator=ACCENT_BLUE,
-                )
-            else:
-                btn.set_style(
-                    bg_color=RAIL_BG,
-                    hover_color="#2B2E34",
-                    fg_color=INK_SECONDARY,
-                    left_indicator=None,
-                )
+            if k != key:
+                frame.place_forget()
+
+        target_frame = self.pages[key]
+        self.animator.cancel("page_enter")
+
+        if animate and changed and self.root.winfo_viewable():
+            target_frame.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0, y=18)
+
+            def slide(t: float) -> None:
+                y_off = int(round(lerp(18.0, 0.0, t)))
+                target_frame.place_configure(y=y_off)
+
+            self.animator.animate("page_enter", 185, slide, ease_out_cubic)
+        else:
+            target_frame.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0, y=0)
+
+        sf = self._scroll_frames.get(key)
+        if sf is not None and changed:
+            sf.scroll_to_top(animate=False)
+
+    # ------------------------------------------------------------------
+    # Safe Variable Parsing & Config Persistence
+    # ------------------------------------------------------------------
 
     @staticmethod
     def _safe_int(var: tk.Variable, default: int, lo: int, hi: int) -> int:
-        """Safely parse base-10 integer from Tk variables (avoids Tcl '08'/'09' octal error and empty-field crash)."""
+        """Safely parse base-10 integer from Tk variables (avoids Tcl '08'/'09' octal error)."""
         try:
             raw = str(var.get()).strip()
             val = int(float(raw)) if "." in raw else int(raw, 10)
@@ -886,6 +1541,7 @@ class AFKOptimizerApp:
         self.config.enable_ecoqos = bool(self.var_ecoqos.get())
         self.config.enable_gpu_clock_lock = bool(self.var_gpu_lock.get())
         self.config.gpu_max_clock_mhz = self._safe_int(self.var_gpu_max_mhz, 480, 300, 900)
+        self.config.game_fps_mode = str(self.var_game_fps_mode.get())
         self.config.display_profile_mode = str(self.var_display_mode.get())
         self.config.enable_refresh_rate_drop = bool(self.var_refresh_drop.get())
         self.config.enable_brightness_drop = bool(self.var_brightness_drop.get())
@@ -905,10 +1561,18 @@ class AFKOptimizerApp:
         self.config.timer_graceful_close_game = bool(self.var_timer_close_game.get())
         self.config.enable_stop_macro_on_restore = bool(self.var_stop_macro.get())
         self.config.macro_exe_path = str(self.var_macro_path.get()).strip()
+        self.config.ui_theme = self.theme.name
         self.config.save()
 
+    # ------------------------------------------------------------------
+    # AFK Mode State Sync & Async Toggle
+    # ------------------------------------------------------------------
+
     def _sync_mode_ui(self) -> None:
+        t = self.theme
         active = self.engine.is_afk_active()
+        self.app_emblem.set_active(active)
+
         if active:
             backup = self.engine.load_backup() or {}
             since = backup.get("activated_at", "")
@@ -917,43 +1581,64 @@ class AFKOptimizerApp:
             orig_br = backup.get("original_brightness")
             prof_lbl = (backup.get("original_display_profile") or {}).get("label", "Màn hình")
             br_part = f", độ sáng {orig_br}%" if orig_br is not None else ""
-            self.lbl_rail_status.config(text="Đang bật chế độ treo máy", fg=ACCENT_AMBER)
-            self.lbl_hero_title.config(text="Chế độ treo máy đang bật", fg=INK_PRIMARY)
+
+            self.lbl_rail_status.config(text="Đang treo máy (AFK)", fg=t.amber)
+            self.status_dot.set_state(t.amber, pulse=True)
+            self.hero_card.configure(highlightbackground=t.amber_border)
+            self._lbl_hero_icon.config(fg=t.amber)
+            self.lbl_hero_title.config(text="Chế độ treo máy đang bật", fg=t.ink_primary)
             self.lbl_hero_desc.config(
                 text=f"Kích hoạt lúc {since} ({prof_lbl}). Khi tắt sẽ khôi phục {orig_plan}, {orig_hz} Hz{br_part} và mở khóa GPU.",
-                fg=ACCENT_AMBER,
+                fg=t.amber,
             )
             self.btn_master.set_style(
                 text="Quay về trạng thái ban đầu",
-                bg_color=ACCENT_CORAL,
-                hover_color=ACCENT_CORAL_HOVER,
+                bg_color=t.coral,
+                hover_color=t.coral_hover,
                 fg_color="#FFFFFF",
-                border_color=ACCENT_CORAL,
+                border_color=t.coral,
+                icon=ICONS["refresh"],
+            )
+            self.settings_infobar.update_content(
+                "Cài đặt phần cứng đang tạm khóa",
+                "Chế độ treo máy đang bật. Hãy khôi phục về trạng thái ban đầu trước khi chỉnh sửa để bảo toàn dữ liệu snapshot.",
+                severity="warning",
             )
         else:
-            self.lbl_rail_status.config(text="Đang hoạt động bình thường", fg=INK_MUTED)
-            self.lbl_hero_title.config(text="Chế độ bình thường", fg=INK_PRIMARY)
+            self.lbl_rail_status.config(text="Chế độ bình thường", fg=t.ink_muted)
+            self.status_dot.set_state(t.sage, pulse=False)
+            self.hero_card.configure(highlightbackground=t.border_card)
+            self._lbl_hero_icon.config(fg=t.accent)
+            self.lbl_hero_title.config(text="Chế độ bình thường", fg=t.ink_primary)
             self.lbl_hero_desc.config(
                 text="Giảm xung CPU, khóa xung GPU, hạ màn hình về 60 Hz và giữ nguyên thời gian chờ màn hình khi sạc.",
-                fg=INK_SECONDARY,
+                fg=t.ink_secondary,
             )
             self.btn_master.set_style(
                 text="Bật chế độ treo máy",
-                bg_color=ACCENT_BLUE,
-                hover_color=ACCENT_BLUE_HOVER,
-                fg_color=INK_ON_ACCENT,
-                border_color=ACCENT_BLUE,
+                bg_color=t.accent,
+                hover_color=t.accent_hover,
+                fg_color=t.ink_on_accent,
+                border_color=t.accent,
+                icon=ICONS["power"],
+            )
+            self.settings_infobar.update_content(
+                "Sẵn sàng tùy chỉnh",
+                "Tất cả thay đổi chỉ tác động lên phiên treo máy và luôn giữ nguyên Power Plan gốc của Windows.",
+                severity="info",
             )
             self.thermal_warned = False
 
         for sw in self._setting_switches:
             sw.set_enabled(not active)
-        wstate = tk.DISABLED if active else tk.NORMAL
-        for w in self._setting_tk_widgets:
-            try:
-                w.configure(state=wstate)
-            except Exception:
-                pass
+        for ctrl in self._setting_controls:
+            if hasattr(ctrl, "set_enabled"):
+                ctrl.set_enabled(not active)
+            else:
+                try:
+                    ctrl.configure(state=tk.DISABLED if active else tk.NORMAL)
+                except Exception:
+                    pass
 
     def _on_master_toggle(self) -> None:
         if self.busy:
@@ -968,8 +1653,9 @@ class AFKOptimizerApp:
 
         self.busy = True
         self.btn_master.set_enabled(False)
+        self.btn_master.set_loading(True)
         self.btn_master.set_style(
-            text="Đang khôi phục trạng thái ban đầu..." if currently_active else "Đang bật chế độ treo máy..."
+            text="Đang khôi phục..." if currently_active else "Đang tối ưu..."
         )
 
         def worker() -> None:
@@ -990,8 +1676,13 @@ class AFKOptimizerApp:
 
     def _finish_toggle(self) -> None:
         self.busy = False
+        self.btn_master.set_loading(False)
         self.btn_master.set_enabled(True)
         self._sync_mode_ui()
+        if self.engine.is_afk_active():
+            self._toast("Đã bật chế độ treo máy an toàn", "success")
+        else:
+            self._toast("Đã khôi phục 100% trạng thái ban đầu", "success")
 
     # ------------------------------------------------------------------
     # Timer & Macro Controls
@@ -1006,52 +1697,58 @@ class AFKOptimizerApp:
             self.var_macro_path.set(chosen)
             self._save_config()
             self._append_log(f"Đã chọn ứng dụng Macro: {chosen}")
+            self._toast("Đã cập nhật đường dẫn Macro", "info")
 
     def _on_stop_macro_now(self) -> None:
         self._save_config()
-        _, msg = stop_macro_process(self.config.macro_exe_path)
+        ok, msg = stop_macro_process(self.config.macro_exe_path)
         self._append_log(msg)
+        self._toast(msg if len(msg) <= 46 else "Đã gửi lệnh dừng Macro", "success" if ok else "warning")
 
     def _apply_preset_hours(self, hours: int) -> None:
         self.var_timer_mode.set("countdown")
         self.var_timer_hours.set(str(hours))
         self.var_timer_minutes.set("0")
         self._save_config()
+        self._toast(f"Đã chọn đếm ngược {hours} giờ", "info")
 
     def _sync_timer_ui(self) -> None:
+        t = self.theme
         running = self.timer_target_dt is not None
         if running:
             self.btn_timer_toggle.set_style(
                 text="Hủy hẹn giờ",
-                bg_color=ACCENT_AMBER,
-                hover_color=ACCENT_AMBER_HOVER,
-                fg_color=INK_ON_ACCENT,
-                border_color=ACCENT_AMBER,
+                bg_color=t.amber,
+                hover_color=t.amber_hover,
+                fg_color="#111111",
+                border_color=t.amber,
             )
         else:
             self.btn_timer_toggle.set_style(
                 text="Bật hẹn giờ",
-                bg_color=CONTROL_BG,
-                hover_color=CONTROL_HOVER,
-                fg_color=INK_PRIMARY,
-                border_color=ACCENT_BLUE,
+                bg_color=t.bg_control,
+                hover_color=t.bg_control_hover,
+                fg_color=t.ink_primary,
+                border_color=t.accent,
             )
             if not self.shutdown_pending:
-                self.lbl_timer_status.config(text="Chưa đặt lịch", fg=INK_MUTED)
+                self.lbl_timer_status.config(text="Chưa đặt lịch", fg=t.ink_muted)
 
         for sw in self._timer_switches:
             sw.set_enabled(not running)
         for b in self._timer_buttons:
             b.set_enabled(not running)
-        wstate = tk.DISABLED if running else tk.NORMAL
-        for w in self._timer_tk_widgets:
-            try:
-                w.configure(state=wstate)
-            except Exception:
-                pass
+        for ctrl in self._timer_controls:
+            if hasattr(ctrl, "set_enabled"):
+                ctrl.set_enabled(not running)
+            else:
+                try:
+                    ctrl.configure(state=tk.DISABLED if running else tk.NORMAL)
+                except Exception:
+                    pass
 
         if self.shutdown_pending:
-            self.btn_abort_shutdown.pack(side=tk.RIGHT, padx=(10, 0))
+            self.btn_abort_shutdown.pack(side=tk.LEFT, padx=(8, 0))
         else:
             self.btn_abort_shutdown.pack_forget()
 
@@ -1061,6 +1758,7 @@ class AFKOptimizerApp:
             self.timer_triggered = False
             self._append_log("Đã hủy hẹn giờ tự động.")
             self._sync_timer_ui()
+            self._toast("Đã hủy hẹn giờ", "info")
             return
 
         self._save_config()
@@ -1091,6 +1789,7 @@ class AFKOptimizerApp:
         self._append_log(f"Đã đặt lịch lúc {target.strftime('%H:%M %d/%m')} sẽ {action_txt}.")
         self._sync_timer_ui()
         self._update_timer_label()
+        self._toast(f"Đã hẹn giờ lúc {target.strftime('%H:%M')}", "success")
 
     def _update_timer_label(self) -> None:
         if self.timer_target_dt is None:
@@ -1101,7 +1800,7 @@ class AFKOptimizerApp:
         act = "tắt máy" if self.config.timer_shutdown_after_restore else "khôi phục"
         self.lbl_timer_status.config(
             text=f"Còn {hrs:02d}:{mins:02d}:{secs:02d} sẽ {act} ({self.timer_target_dt.strftime('%H:%M')})",
-            fg=ACCENT_AMBER,
+            fg=self.theme.amber,
         )
 
     def _timer_tick(self) -> None:
@@ -1121,10 +1820,11 @@ class AFKOptimizerApp:
         do_shutdown = self.config.timer_shutdown_after_restore
         self.busy = True
         self.btn_master.set_enabled(False)
+        self.btn_master.set_loading(True)
         self.btn_master.set_style(text="Đang thực thi lịch hẹn...")
         self.lbl_timer_status.config(
             text="Đang khôi phục và chuẩn bị tắt máy..." if do_shutdown else "Đang khôi phục trạng thái ban đầu...",
-            fg=ACCENT_CORAL if do_shutdown else ACCENT_SAGE,
+            fg=self.theme.coral_text if do_shutdown else self.theme.sage,
         )
 
         def worker() -> None:
@@ -1149,14 +1849,15 @@ class AFKOptimizerApp:
             finally:
                 def done() -> None:
                     self.busy = False
+                    self.btn_master.set_loading(False)
                     self.btn_master.set_enabled(True)
                     self.shutdown_pending = bool(do_shutdown and shutdown_ok)
                     self._sync_mode_ui()
                     self._sync_timer_ui()
                     if self.shutdown_pending:
                         self.lbl_timer_status.config(
-                            text=f"Máy sẽ tắt sau {self.config.timer_shutdown_delay_sec} giây, bấm Hủy tắt máy để dừng",
-                            fg=ACCENT_CORAL,
+                            text=f"Tắt sau {self.config.timer_shutdown_delay_sec}s — bấm Hủy tắt máy để dừng",
+                            fg=self.theme.coral_text,
                         )
                 self.root.after(0, done)
 
@@ -1168,7 +1869,8 @@ class AFKOptimizerApp:
         if ok:
             self.shutdown_pending = False
             self._sync_timer_ui()
-            self.lbl_timer_status.config(text="Đã hủy lệnh tắt máy", fg=ACCENT_SAGE)
+            self.lbl_timer_status.config(text="Đã hủy lệnh tắt máy", fg=self.theme.sage)
+            self._toast("Đã hủy lệnh tắt máy", "success")
 
     def _elevate_now(self) -> None:
         if relaunch_as_admin(module_args=["-m", "afk_optimizer"]):
@@ -1177,9 +1879,14 @@ class AFKOptimizerApp:
         else:
             messagebox.showwarning("Quyền quản trị", "Không thể mở lại bằng quyền quản trị vì hộp thoại UAC đã bị hủy.")
 
+    # ------------------------------------------------------------------
+    # Logging & Events
+    # ------------------------------------------------------------------
+
     def _set_last_event(self, text: str) -> None:
         clean = text.strip()
-        short = clean if len(clean) <= 84 else clean[:81] + "..."
+        self._last_event_text = clean
+        short = clean if len(clean) <= 92 else clean[:89] + "..."
         self.lbl_last_event.config(text=short)
 
     def _reload_log_from_file(self, force: bool = False) -> None:
@@ -1188,32 +1895,34 @@ class AFKOptimizerApp:
             return
         self._log_file_sig = sig
         content = read_log_file()
-        self.txt_log.configure(state=tk.NORMAL)
-        self.txt_log.delete("1.0", tk.END)
+        self._raw_log_text = content
+        self._render_log_view()
         if content:
-            self.txt_log.insert(tk.END, content)
-            self.txt_log.see(tk.END)
             last_lines = [ln for ln in content.splitlines() if ln.strip()]
             if last_lines:
                 self._set_last_event(last_lines[-1])
-        self.txt_log.configure(state=tk.DISABLED)
 
     def _append_log(self, text: str, persist: bool = True) -> None:
         line = append_log(text) if persist else text
         self._log_file_sig = get_log_file_signature()
-        self.txt_log.configure(state=tk.NORMAL)
-        self.txt_log.insert(tk.END, line + "\n")
-        self.txt_log.see(tk.END)
-        self.txt_log.configure(state=tk.DISABLED)
+        self._raw_log_text += line + "\n"
+        mode = str(self.var_log_filter.get())
+        if mode == "all" and not self._log_query.strip():
+            self.txt_log.configure(state=tk.NORMAL)
+            self._insert_styled_line(line)
+            self.txt_log.see(tk.END)
+            self.txt_log.configure(state=tk.DISABLED)
+        else:
+            self._render_log_view()
         self._set_last_event(line)
 
     def _clear_log(self) -> None:
         clear_log_file()
         self._log_file_sig = get_log_file_signature()
-        self.txt_log.configure(state=tk.NORMAL)
-        self.txt_log.delete("1.0", tk.END)
-        self.txt_log.configure(state=tk.DISABLED)
+        self._raw_log_text = ""
+        self._render_log_view()
         self._set_last_event("")
+        self._toast("Đã xóa toàn bộ nhật ký", "info")
 
     # ------------------------------------------------------------------
     # Telemetry Loop
@@ -1238,6 +1947,8 @@ class AFKOptimizerApp:
                 time.sleep(0.1)
 
     def _update_telemetry_ui(self, t: dict[str, Any]) -> None:
+        self._last_telemetry = dict(t)
+        pal = self.theme
         temp = t.get("gpu_temp_c")
         pwr = t.get("gpu_power_w")
         clk = t.get("gpu_clock_mhz")
@@ -1247,13 +1958,13 @@ class AFKOptimizerApp:
         self.thermal_bar.update_reading(temp, pwr, self.config.thermal_alert_temp_c)
 
         if temp is not None:
-            t_color = ACCENT_SAGE if temp <= 48 else (ACCENT_AMBER if temp < self.config.thermal_alert_temp_c else ACCENT_CORAL)
+            t_color = pal.sage if temp <= 48 else (pal.amber if temp < self.config.thermal_alert_temp_c else (pal.coral_text if pal.is_dark else pal.coral))
             self.metric_labels["gpu_temp"].config(text=f"{temp} °C", fg=t_color)
             if temp >= self.config.thermal_alert_temp_c and not self.thermal_warned and self.engine.is_afk_active():
                 self.thermal_warned = True
                 self._append_log(f"Cảnh báo nhiệt độ GPU đạt {temp} °C (vượt ngưỡng {self.config.thermal_alert_temp_c} °C).")
         else:
-            self.metric_labels["gpu_temp"].config(text="Không có", fg=INK_MUTED)
+            self.metric_labels["gpu_temp"].config(text="Không có", fg=pal.ink_muted)
 
         self.metric_labels["gpu_power"].config(text=f"{pwr} W" if pwr is not None else "—")
         self.metric_labels["gpu_clock"].config(text=f"{clk} MHz" if clk is not None else "—")
@@ -1264,26 +1975,26 @@ class AFKOptimizerApp:
         cpu_perf = t.get("cpu_perf_pct")
         self.metric_labels["cpu_perf"].config(
             text=f"{cpu_perf} %" if cpu_perf is not None else "—",
-            fg=ACCENT_SAGE if (cpu_perf is not None and cpu_perf <= 100) else INK_PRIMARY,
+            fg=pal.sage if (cpu_perf is not None and cpu_perf <= 100) else pal.ink_primary,
         )
 
         if t.get("tbh_running"):
             ram = t.get("tbh_ram_mb")
             self.metric_labels["game_state"].config(
                 text=f"Đang chạy ({ram} MB)" if ram is not None else "Đang chạy",
-                fg=ACCENT_SAGE,
+                fg=pal.sage,
             )
         else:
-            self.metric_labels["game_state"].config(text="Chưa mở", fg=INK_MUTED)
+            self.metric_labels["game_state"].config(text="Chưa mở", fg=pal.ink_muted)
 
         prof = t.get("display_profile")
         if isinstance(prof, dict) and prof.get("label"):
             self.metric_labels["display_out"].config(
                 text=str(prof["label"]),
-                fg=ACCENT_BLUE if prof.get("mode") == "external_only" else INK_PRIMARY,
+                fg=pal.accent if prof.get("mode") == "external_only" else pal.ink_secondary,
             )
         else:
-            self.metric_labels["display_out"].config(text="—", fg=INK_MUTED)
+            self.metric_labels["display_out"].config(text="—", fg=pal.ink_muted)
 
         hz = t.get("display_hz")
         br = t.get("brightness_pct")
@@ -1292,7 +2003,7 @@ class AFKOptimizerApp:
             disp_txt += f" / {br}%"
         self.metric_labels["display_hz"].config(
             text=disp_txt,
-            fg=ACCENT_BLUE if hz == 60 else INK_PRIMARY,
+            fg=pal.accent if hz == 60 else pal.ink_primary,
         )
 
         self.metric_labels["power_plan"].config(text=str(t.get("power_plan_name") or "—"))
@@ -1303,9 +2014,9 @@ class AFKOptimizerApp:
             b_txt = f"{bat_pct}%"
             if bat_full:
                 b_txt += f" ({bat_full / 1000:.0f} Wh)"
-            self.metric_labels["battery"].config(text=b_txt, fg=ACCENT_SAGE)
+            self.metric_labels["battery"].config(text=b_txt, fg=pal.sage)
         else:
-            self.metric_labels["battery"].config(text="—", fg=INK_MUTED)
+            self.metric_labels["battery"].config(text="—", fg=pal.ink_muted)
 
     def _on_close(self) -> None:
         if self.timer_target_dt is not None:
@@ -1329,6 +2040,7 @@ class AFKOptimizerApp:
             if ans is True:
                 self.engine.disable_afk()
         self.stop_event.set()
+        self.animator.cancel_all()
         self.root.destroy()
 
 

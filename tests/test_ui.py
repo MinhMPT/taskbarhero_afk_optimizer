@@ -63,15 +63,21 @@ class DesktopGuiTests(unittest.TestCase):
                     self.assertEqual(gui.current_page, page)
                     root.update()
 
-                # Display profile mode & Standby persistence
+                # Display profile mode, FPS mode & Standby persistence
                 gui.var_display_mode.set("external")
                 gui.var_ext_standby.set(True)
+                gui.var_game_fps_mode.set("keep")
                 gui.var_macro_path.set("tinytask.exe")
                 gui._save_config()
                 reloaded = core.OptimizerConfig.load()
                 self.assertEqual(reloaded.display_profile_mode, "external")
                 self.assertTrue(reloaded.enable_external_standby_on_afk)
+                self.assertEqual(reloaded.game_fps_mode, "keep")
                 self.assertEqual(reloaded.macro_exe_path, "tinytask.exe")
+
+                gui.var_game_fps_mode.set("cap_30")
+                gui._save_config()
+                self.assertEqual(core.OptimizerConfig.load().game_fps_mode, "cap_30")
 
                 # Stop Macro Now action
                 gui._on_stop_macro_now()
@@ -154,6 +160,72 @@ class DesktopGuiTests(unittest.TestCase):
                 self.assertEqual(gui.txt_log.get("1.0", tk.END).strip(), "")
                 self.assertEqual(log_path.read_text(encoding="utf-8"), "")
 
+                gui.stop_event.set()
+                root.destroy()
+
+    def test_theme_switch_settings_search_and_log_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            telem = self._sample_telemetry(external=True, temp_c=45)
+            log_path = td_path / "afk_optimizer.log"
+            log_path.write_text(
+                "[2026-12-27 02:00:00] Đã bật chế độ treo máy\n"
+                "[2026-12-27 02:10:00] Cảnh báo nhiệt độ GPU đạt 74 °C\n"
+                "[2026-12-27 02:20:00] Đã khôi phục 100% trạng thái ban đầu\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(core, "CONFIG_FILE", td_path / "config.json"), \
+                 mock.patch.object(core, "BACKUP_FILE", td_path / "state_backup.json"), \
+                 mock.patch.object(core, "LOG_FILE", log_path), \
+                 mock.patch.object(ui, "read_telemetry", return_value=telem):
+                root = tk.Tk()
+                root.withdraw()
+                gui = ui.AFKOptimizerApp(root)
+                gui._update_telemetry_ui(telem)
+
+                # Settings live search switches to settings page and filters cards
+                gui._on_settings_search("nvidia")
+                self.assertEqual(gui.current_page, "settings")
+                self.assertEqual(gui._lbl_settings_empty.winfo_manager(), "")
+                gui._on_settings_search("zzz_no_such_setting_xyz")
+                self.assertEqual(gui._lbl_settings_empty.winfo_manager(), "pack")
+                gui._on_settings_search("")
+                self.assertEqual(gui._lbl_settings_empty.winfo_manager(), "")
+
+                # Theme switch preserves page, timer, and cached telemetry
+                gui._apply_preset_hours(4)
+                gui._on_timer_toggle()
+                saved_target = gui.timer_target_dt
+                gui._switch_page("log")
+                gui._apply_theme("light")
+                self.assertEqual(gui.theme.name, "light")
+                self.assertEqual(gui.current_page, "log")
+                self.assertEqual(gui.timer_target_dt, saved_target)
+                self.assertEqual(gui.metric_labels["display_out"].cget("text"), "Màn rời (HDMI)")
+                self.assertEqual(core.OptimizerConfig.load().ui_theme, "light")
+
+                gui._toggle_theme_quick()
+                self.assertEqual(gui.theme.name, "dark")
+
+                # Log filters work without mutating file
+                gui.var_log_filter.set("warn")
+                gui._render_log_view()
+                warn_txt = gui.txt_log.get("1.0", tk.END)
+                self.assertIn("Cảnh báo", warn_txt)
+                self.assertNotIn("02:20:00", warn_txt)
+
+                gui.var_log_filter.set("restore")
+                gui._render_log_view()
+                res_txt = gui.txt_log.get("1.0", tk.END)
+                self.assertIn("khôi phục", res_txt)
+                self.assertNotIn("02:10:00", res_txt)
+
+                gui.var_log_filter.set("all")
+                gui._render_log_view()
+                gui._copy_log()
+                self.assertIn("02:00:00", gui.txt_log.get("1.0", tk.END))
+
+                gui._on_timer_toggle()  # cancel timer cleanly
                 gui.stop_event.set()
                 root.destroy()
 

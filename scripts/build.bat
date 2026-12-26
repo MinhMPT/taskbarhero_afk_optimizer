@@ -9,6 +9,8 @@ python -m PyInstaller ^
     --onefile ^
     --windowed ^
     --uac-admin ^
+    --icon "%ROOT%\src\afk_optimizer\assets\app_icon.ico" ^
+    --add-data "%ROOT%\src\afk_optimizer\assets\app_icon.ico;afk_optimizer\assets" ^
     --name TaskbarHero_AFK_Optimizer ^
     --paths "%ROOT%\src" ^
     --distpath "%ROOT%\build" ^
